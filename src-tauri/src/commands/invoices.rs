@@ -55,7 +55,7 @@ const SELECT_COLUMNS: &str = r#"
 
 /// Retrieve a paginated, optionally filtered list of invoices.
 #[tauri::command]
-pub fn get_all(
+pub fn invoices_get_all(
     filters: Option<InvoiceFilters>,
     pagination: Option<PaginationParams>,
 ) -> AppResult<PaginatedResult<Invoice>> {
@@ -208,7 +208,7 @@ pub fn get_all(
 
 /// Retrieve a single invoice by its primary key.
 #[tauri::command]
-pub fn get_by_id(id: i64) -> AppResult<Invoice> {
+pub fn invoices_get_by_id(id: i64) -> AppResult<Invoice> {
     with_conn(|conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT {} FROM invoices WHERE id = ?",
@@ -223,7 +223,7 @@ pub fn get_by_id(id: i64) -> AppResult<Invoice> {
 
 /// Insert a new invoice and return the created row.
 #[tauri::command]
-pub fn create(params: CreateInvoiceParams) -> AppResult<Invoice> {
+pub fn invoices_create(params: CreateInvoiceParams) -> AppResult<Invoice> {
     with_conn(|conn| {
         let source = params.source.unwrap_or_else(|| "manual".to_string());
 
@@ -271,7 +271,7 @@ pub fn create(params: CreateInvoiceParams) -> AppResult<Invoice> {
 /// Update specific fields of an invoice. Only fields that are `Some(...)` in
 /// `params` will be changed; `None` fields are left untouched.
 #[tauri::command]
-pub fn update(id: i64, params: UpdateInvoiceParams) -> AppResult<()> {
+pub fn invoices_update(id: i64, params: UpdateInvoiceParams) -> AppResult<()> {
     with_conn(|conn| {
         // Build SET clause dynamically.
         let mut set_parts: Vec<String> = Vec::new();
@@ -354,7 +354,7 @@ pub fn update(id: i64, params: UpdateInvoiceParams) -> AppResult<()> {
 /// Delete an invoice by id. If the invoice has an associated file on disk the
 /// file is removed as well.
 #[tauri::command]
-pub fn remove(id: i64) -> AppResult<()> {
+pub fn invoices_remove(id: i64) -> AppResult<()> {
     with_conn(|conn| {
         // Look up file_path before deleting so we can clean up the file.
         let file_path: Option<String> = conn
@@ -386,7 +386,7 @@ pub fn remove(id: i64) -> AppResult<()> {
 
 /// Delete multiple invoices at once.
 #[tauri::command]
-pub fn batch_delete(ids: Vec<i64>) -> AppResult<()> {
+pub fn invoices_batch_delete(ids: Vec<i64>) -> AppResult<()> {
     with_conn(|conn| {
         // Collect file paths for cleanup.
         let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
@@ -420,7 +420,7 @@ pub fn batch_delete(ids: Vec<i64>) -> AppResult<()> {
 
 /// Set the category for a batch of invoices.
 #[tauri::command]
-pub fn batch_update_category(ids: Vec<i64>, category: String) -> AppResult<()> {
+pub fn invoices_batch_update_category(ids: Vec<i64>, category: String) -> AppResult<()> {
     with_conn(|conn| {
         if ids.is_empty() {
             return Ok(());
@@ -448,7 +448,7 @@ pub fn batch_update_category(ids: Vec<i64>, category: String) -> AppResult<()> {
 
 /// Return invoice counts grouped by status, e.g. `[{"status":"reimbursed","count":5}, ...]`.
 #[tauri::command]
-pub fn count_by_status() -> AppResult<Vec<serde_json::Value>> {
+pub fn invoices_count_by_status() -> AppResult<Vec<serde_json::Value>> {
     with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT status, COUNT(*) as count FROM invoices GROUP BY status",
@@ -469,7 +469,7 @@ pub fn count_by_status() -> AppResult<Vec<serde_json::Value>> {
 
 /// Return all distinct non-null category values currently in use.
 #[tauri::command]
-pub fn get_categories() -> AppResult<Vec<String>> {
+pub fn invoices_get_categories() -> AppResult<Vec<String>> {
     with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT category FROM invoices WHERE category IS NOT NULL AND category != '' ORDER BY category",
@@ -484,7 +484,7 @@ pub fn get_categories() -> AppResult<Vec<String>> {
 /// Export invoices matching the given filters as a CSV string with camelCase
 /// headers.
 #[tauri::command]
-pub fn export_csv(filters: Option<InvoiceFilters>) -> AppResult<String> {
+pub fn invoices_export_csv(filters: Option<InvoiceFilters>) -> AppResult<String> {
     with_conn(|conn| {
         let filters = filters.unwrap_or(InvoiceFilters {
             status: None,
@@ -648,7 +648,7 @@ pub fn export_csv(filters: Option<InvoiceFilters>) -> AppResult<String> {
 /// Existing files are moved via `std::fs::rename`; the database `file_path`
 /// column is updated to reflect the new location.
 #[tauri::command]
-pub fn batch_rename(ids: Vec<i64>) -> AppResult<()> {
+pub fn invoices_batch_rename(ids: Vec<i64>) -> AppResult<()> {
     with_conn(|conn| {
         if ids.is_empty() {
             return Ok(());
@@ -731,7 +731,7 @@ pub fn batch_rename(ids: Vec<i64>) -> AppResult<()> {
 
 /// Open a file (invoice PDF, OFD, etc.) using the system's default application.
 #[tauri::command]
-pub fn open_file(_app: tauri::AppHandle, path: String) -> AppResult<()> {
+pub fn invoices_open_file(_app: tauri::AppHandle, path: String) -> AppResult<()> {
     let result = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(&path).spawn()
     } else if cfg!(target_os = "windows") {
@@ -747,7 +747,7 @@ pub fn open_file(_app: tauri::AppHandle, path: String) -> AppResult<()> {
 
 /// Read the contents of a file from disk and return it as a base64-encoded string.
 #[tauri::command]
-pub fn read_file_as_base64(path: String) -> AppResult<String> {
+pub fn invoices_read_file_as_base64(path: String) -> AppResult<String> {
     let bytes = std::fs::read(&path)?;
     Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes))
 }
@@ -768,7 +768,7 @@ pub fn read_file_as_base64(path: String) -> AppResult<String> {
 ///   Ok(paths.unwrap_or_default().into_iter().map(|p| p.to_string_lossy().to_string()).collect())
 ///   ```
 #[tauri::command]
-pub async fn import_files(_app: tauri::AppHandle) -> AppResult<Vec<String>> {
+pub async fn invoices_import_files(_app: tauri::AppHandle) -> AppResult<Vec<String>> {
     // TODO: implement file dialog via tauri-plugin-dialog
     Ok(vec![])
 }
@@ -778,7 +778,7 @@ pub async fn import_files(_app: tauri::AppHandle) -> AppResult<Vec<String>> {
 /// TODO: Implement parser pipeline (OFD -> invoice-ofd2json, XML -> fast-xml-parser,
 ///   PDF -> Baidu OCR) and persist parsed invoices.
 #[tauri::command]
-pub async fn import_and_parse(
+pub async fn invoices_import_and_parse(
     _app: tauri::AppHandle,
     _file_paths: Vec<String>,
 ) -> AppResult<ImportSummary> {
@@ -795,7 +795,7 @@ pub async fn import_and_parse(
 ///
 /// TODO: Implement using the same parser pipeline as import_and_parse.
 #[tauri::command]
-pub async fn parse_file(_app: tauri::AppHandle, _file_path: String) -> AppResult<ParsePreview> {
+pub async fn invoices_parse_file(_app: tauri::AppHandle, _file_path: String) -> AppResult<ParsePreview> {
     // TODO: implement file parsing
     Err(AppError::Custom("Parse not implemented yet".into()))
 }
@@ -805,7 +805,7 @@ pub async fn parse_file(_app: tauri::AppHandle, _file_path: String) -> AppResult
 ///
 /// TODO: Implement ZIP creation using the `zip` crate and open/save dialog.
 #[tauri::command]
-pub async fn export_files(_app: tauri::AppHandle, _ids: Vec<i64>) -> AppResult<String> {
+pub async fn invoices_export_files(_app: tauri::AppHandle, _ids: Vec<i64>) -> AppResult<String> {
     // TODO: implement zip export of invoice files
     Ok(String::new())
 }

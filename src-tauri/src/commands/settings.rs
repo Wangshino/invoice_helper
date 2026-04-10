@@ -1,7 +1,7 @@
 use crate::errors::AppResult;
 use crate::services::db;
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn settings_get(key: String) -> AppResult<Option<String>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
@@ -15,7 +15,7 @@ pub fn settings_get(key: String) -> AppResult<Option<String>> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn settings_set(key: String, value: String) -> AppResult<()> {
     db::with_conn(|conn| {
         conn.execute(
@@ -26,7 +26,7 @@ pub fn settings_set(key: String, value: String) -> AppResult<()> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn settings_get_all() -> AppResult<Vec<serde_json::Value>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;

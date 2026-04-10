@@ -2,7 +2,7 @@ use crate::errors::{AppError, AppResult};
 use crate::models::SyncLog;
 use crate::services::db;
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sync_logs_get_all() -> AppResult<Vec<SyncLog>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -30,7 +30,7 @@ pub fn sync_logs_get_all() -> AppResult<Vec<SyncLog>> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sync_logs_get_by_id(id: i64) -> AppResult<SyncLog> {
     db::with_conn(|conn| {
         let log = conn
@@ -63,7 +63,7 @@ pub fn sync_logs_get_by_id(id: i64) -> AppResult<SyncLog> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sync_logs_remove(id: i64) -> AppResult<()> {
     db::with_conn(|conn| {
         let affected = conn.execute(
@@ -82,7 +82,7 @@ pub fn sync_logs_remove(id: i64) -> AppResult<()> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sync_logs_clear_all() -> AppResult<()> {
     db::with_conn(|conn| {
         conn.execute("DELETE FROM sync_logs", [])?;
@@ -90,7 +90,7 @@ pub fn sync_logs_clear_all() -> AppResult<()> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sync_logs_clear_by_account(account_id: i64) -> AppResult<()> {
     db::with_conn(|conn| {
         conn.execute(

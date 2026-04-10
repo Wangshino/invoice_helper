@@ -370,13 +370,10 @@ export const api = {
         callback(event.payload.status, event.payload.info)
       }).then((fn) => {
         unlisten = fn
+      }).catch(() => {
+        // Tauri internals not available (e.g. running in browser during dev)
       })
 
-      // Return an unsubscribe function.
-      // Note: because listen() is async, the first few events could theoretically
-      // arrive before the unlisten handle is ready. In practice this is not an
-      // issue because the Tauri backend emits status events well after the
-      // frontend has set up the listener.
       return () => {
         unlisten?.()
       }
@@ -399,6 +396,8 @@ export const api = {
         callback(event.payload)
       }).then((fn) => {
         unlisten = fn
+      }).catch(() => {
+        // Tauri internals not available (e.g. running in browser during dev)
       })
 
       return () => {

@@ -109,7 +109,7 @@ fn row_to_reimbursement(row: &rusqlite::Row) -> Result<Reimbursement, rusqlite::
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn reimbursements_get_all(
     filters: Option<ReimbursementFilters>,
     pagination: Option<PaginationParams>,
@@ -192,7 +192,7 @@ pub fn reimbursements_get_all(
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn reimbursements_get_by_id(id: i64) -> AppResult<Reimbursement> {
     db::with_conn(|conn| {
         let mut reimbursement = conn
@@ -218,7 +218,7 @@ pub fn reimbursements_get_by_id(id: i64) -> AppResult<Reimbursement> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn reimbursements_create(params: CreateReimbursementParams) -> AppResult<Reimbursement> {
     db::with_conn(|conn| {
         let status = params.status.unwrap_or_else(|| "draft".to_string());
@@ -284,7 +284,7 @@ pub fn reimbursements_create(params: CreateReimbursementParams) -> AppResult<Rei
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn reimbursements_update(id: i64, params: UpdateReimbursementParams) -> AppResult<()> {
     db::with_conn(|conn| {
         // Verify the reimbursement exists
@@ -400,7 +400,7 @@ pub fn reimbursements_update(id: i64, params: UpdateReimbursementParams) -> AppR
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn reimbursements_remove(id: i64) -> AppResult<()> {
     db::with_conn(|conn| {
         // First, revert associated invoices to unreimbursed
@@ -427,13 +427,13 @@ pub fn reimbursements_remove(id: i64) -> AppResult<()> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub async fn reimbursements_send_email(_app: tauri::AppHandle, _id: i64) -> AppResult<()> {
     // TODO: Implement actual email sending logic
     Ok(())
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn reimbursements_count_by_status() -> AppResult<Vec<serde_json::Value>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -457,7 +457,7 @@ pub fn reimbursements_count_by_status() -> AppResult<Vec<serde_json::Value>> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn reimbursements_preview_email(_id: i64) -> AppResult<serde_json::Value> {
     // TODO: Implement actual email preview generation
     Ok(serde_json::json!({

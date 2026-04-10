@@ -2,7 +2,7 @@ use crate::errors::AppResult;
 use crate::models::OperationLog;
 use crate::services::db;
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn operation_logs_get_recent() -> AppResult<Vec<OperationLog>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -29,7 +29,7 @@ pub fn operation_logs_get_recent() -> AppResult<Vec<OperationLog>> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn operation_logs_clear_all() -> AppResult<()> {
     db::with_conn(|conn| {
         conn.execute("DELETE FROM operation_logs", [])?;

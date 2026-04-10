@@ -2,7 +2,7 @@ use crate::errors::{AppError, AppResult};
 use crate::models::*;
 use crate::services::db;
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn email_accounts_get_all() -> AppResult<Vec<EmailAccount>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -34,7 +34,7 @@ pub fn email_accounts_get_all() -> AppResult<Vec<EmailAccount>> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn email_accounts_get_by_id(id: i64) -> AppResult<EmailAccount> {
     db::with_conn(|conn| {
         let account = conn.query_row(
@@ -69,7 +69,7 @@ pub fn email_accounts_get_by_id(id: i64) -> AppResult<EmailAccount> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn email_accounts_create(params: CreateEmailAccountParams) -> AppResult<EmailAccount> {
     db::with_conn(|conn| {
         let imap_port = params.imap_port.unwrap_or(993);
@@ -122,7 +122,7 @@ pub fn email_accounts_create(params: CreateEmailAccountParams) -> AppResult<Emai
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn email_accounts_update(id: i64, params: UpdateEmailAccountParams) -> AppResult<()> {
     db::with_conn(|conn| {
         // Verify the account exists
@@ -195,7 +195,7 @@ pub fn email_accounts_update(id: i64, params: UpdateEmailAccountParams) -> AppRe
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn email_accounts_remove(id: i64) -> AppResult<()> {
     db::with_conn(|conn| {
         let affected = conn.execute(
@@ -214,7 +214,7 @@ pub fn email_accounts_remove(id: i64) -> AppResult<()> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub async fn email_accounts_test_connection(
     _host: String,
     _port: i64,
@@ -225,13 +225,13 @@ pub async fn email_accounts_test_connection(
     Ok(true)
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub async fn email_accounts_test_connection_by_id(_id: i64) -> AppResult<bool> {
     // TODO: Implement actual IMAP connection test by account id
     Ok(true)
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub async fn email_accounts_sync_emails(
     _app: tauri::AppHandle,
     _id: i64,
@@ -244,7 +244,7 @@ pub async fn email_accounts_sync_emails(
     }))
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub async fn email_accounts_list_folders(
     _host: String,
     _port: i64,
@@ -255,13 +255,13 @@ pub async fn email_accounts_list_folders(
     Ok(vec!["INBOX".to_string()])
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub async fn email_accounts_list_folders_by_id(_id: i64) -> AppResult<Vec<String>> {
     // TODO: Implement actual IMAP folder listing by account id
     Ok(vec!["INBOX".to_string()])
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn email_accounts_reset_sync(id: i64) -> AppResult<()> {
     db::with_conn(|conn| {
         let affected = conn.execute(

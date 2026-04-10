@@ -2,7 +2,7 @@ use crate::errors::{AppError, AppResult};
 use crate::models::SentEmail;
 use crate::services::db;
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sent_emails_get_all() -> AppResult<Vec<SentEmail>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -29,7 +29,7 @@ pub fn sent_emails_get_all() -> AppResult<Vec<SentEmail>> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sent_emails_find_by_reimbursement(reimbursement_id: i64) -> AppResult<Vec<SentEmail>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -57,7 +57,7 @@ pub fn sent_emails_find_by_reimbursement(reimbursement_id: i64) -> AppResult<Vec
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sent_emails_remove(id: i64) -> AppResult<()> {
     db::with_conn(|conn| {
         let affected = conn.execute(
@@ -76,7 +76,7 @@ pub fn sent_emails_remove(id: i64) -> AppResult<()> {
     })
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn sent_emails_clear_all() -> AppResult<()> {
     db::with_conn(|conn| {
         conn.execute("DELETE FROM sent_emails", [])?;

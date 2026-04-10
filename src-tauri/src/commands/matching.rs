@@ -2,7 +2,7 @@ use crate::errors::AppResult;
 use crate::models::*;
 use crate::services::db;
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command]
 pub fn matching_find_best_combinations(
     target_amount: f64,
     invoice_ids: Vec<i64>,

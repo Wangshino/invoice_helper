@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import {
   App,
   Button,
@@ -56,7 +57,7 @@ export default function EmailImport(): React.ReactElement {
   const [logDetailOpen, setLogDetailOpen] = useState(false)
 
   const loadAccounts = useCallback(async () => {
-    const result = await window.api.emailAccounts.getAll()
+    const result = await api.emailAccounts.getAll()
     if (result.success && result.data) {
       setAccounts(result.data)
       if (result.data.length > 0 && !selectedAccountId) {
@@ -71,7 +72,7 @@ export default function EmailImport(): React.ReactElement {
 
   // Load sync log history
   const loadSyncLogs = useCallback(async () => {
-    const result = await window.api.syncLogs.getAll(selectedAccountId ?? undefined)
+    const result = await api.syncLogs.getAll(selectedAccountId ?? undefined)
     if (result.success && result.data) {
       setSyncLogs(result.data)
     }
@@ -84,7 +85,7 @@ export default function EmailImport(): React.ReactElement {
   // Load debug log when debug is enabled
   const refreshLog = useCallback(async () => {
     if (!debugEnabled) return
-    const result = await window.api.emailSync.getLog()
+    const result = await api.emailSync.getLog()
     if (result.success && result.data !== undefined) {
       setSyncLog(result.data)
     }
@@ -101,14 +102,14 @@ export default function EmailImport(): React.ReactElement {
 
   const handleToggleDebug = async (enabled: boolean): Promise<void> => {
     setDebugEnabled(enabled)
-    await window.api.emailSync.setDebug(enabled)
+    await api.emailSync.setDebug(enabled)
     if (!enabled) {
       setSyncLog('')
     }
   }
 
   const handleClearLog = async (): Promise<void> => {
-    await window.api.emailSync.clearLog()
+    await api.emailSync.clearLog()
     setSyncLog('')
     message.success('日志已清空')
   }
@@ -126,7 +127,7 @@ export default function EmailImport(): React.ReactElement {
     setSyncing(true)
     setSyncResult(null)
     try {
-      const result = await window.api.emailAccounts.syncEmails(selectedAccountId)
+      const result = await api.emailAccounts.syncEmails(selectedAccountId)
       if (result.success && result.data) {
         setSyncResult(result.data)
         if (result.data.imported.length > 0) {
@@ -147,7 +148,7 @@ export default function EmailImport(): React.ReactElement {
 
   const handleResetSync = async (): Promise<void> => {
     if (!selectedAccountId) return
-    const result = await window.api.emailAccounts.resetSync(selectedAccountId)
+    const result = await api.emailAccounts.resetSync(selectedAccountId)
     if (result.success) {
       message.success('同步进度已重置，下次同步将从头开始')
     } else {
@@ -156,7 +157,7 @@ export default function EmailImport(): React.ReactElement {
   }
 
   const handleDeleteSyncLog = async (id: number): Promise<void> => {
-    const result = await window.api.syncLogs.remove(id)
+    const result = await api.syncLogs.remove(id)
     if (result.success) {
       message.success('已删除')
       loadSyncLogs()
@@ -165,8 +166,8 @@ export default function EmailImport(): React.ReactElement {
 
   const handleClearAllLogs = async (): Promise<void> => {
     const result = selectedAccountId
-      ? await window.api.syncLogs.clearByAccount(selectedAccountId)
-      : await window.api.syncLogs.clearAll()
+      ? await api.syncLogs.clearByAccount(selectedAccountId)
+      : await api.syncLogs.clearAll()
     if (result.success) {
       message.success('已清空所有记录')
       loadSyncLogs()

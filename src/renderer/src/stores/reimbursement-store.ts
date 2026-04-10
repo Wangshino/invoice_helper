@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { api } from '../lib/api-adapter'
 import type { Reimbursement, ReimbursementFilters } from '../../../shared/types'
 
 interface ReimbursementStore {
@@ -37,7 +38,7 @@ export const useReimbursementStore = create<ReimbursementStore>((set, get) => ({
   loadList: async () => {
     set({ loading: true })
     const { filters, pagination } = get()
-    const result = await window.api.reimbursements.getAll(filters, pagination)
+    const result = await api.reimbursements.getAll(filters, pagination)
     if (result.success && result.data) {
       const data = result.data
       if ('items' in data) {
@@ -50,7 +51,7 @@ export const useReimbursementStore = create<ReimbursementStore>((set, get) => ({
   },
 
   loadStats: async () => {
-    const result = await window.api.reimbursements.countByStatus()
+    const result = await api.reimbursements.countByStatus()
     if (result.success && result.data) set({ stats: result.data })
   },
 

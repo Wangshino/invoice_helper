@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { api } from '../lib/api-adapter'
 import { useShallow } from 'zustand/react/shallow'
 import {
   App,
@@ -90,7 +91,7 @@ export default function Invoices(): React.ReactElement {
 
   // Actions
   const handleDelete = useCallback(async (id: number) => {
-    const result = await window.api.invoices.remove(id)
+    const result = await api.invoices.remove(id)
     if (result.success) {
       invalidate()
       setSelectedRowKeys((prev) => prev.filter((k) => k !== id))
@@ -106,19 +107,19 @@ export default function Invoices(): React.ReactElement {
   }, [])
 
   const handleOpenFile = useCallback(async (id: number) => {
-    const result = await window.api.invoices.openFile(id)
+    const result = await api.invoices.openFile(id)
     if (!result.success) msgApi.error('打开文件失败: ' + (result.error || '未知错误'))
   }, [msgApi])
 
   const handleExportSingle = useCallback(async (id: number) => {
-    const result = await window.api.invoices.exportFiles([id])
+    const result = await api.invoices.exportFiles([id])
     if (result.success && result.data) msgApi.success(result.data)
     else if (!result.success) msgApi.error('导出失败: ' + (result.error || '未知错误'))
   }, [msgApi])
 
   const handleBatchDelete = useCallback(async () => {
     const ids = selectedRowKeys.map(Number)
-    const result = await window.api.invoices.batchDelete(ids)
+    const result = await api.invoices.batchDelete(ids)
     if (result.success) {
       const count = ids.length
       invalidate()
@@ -131,7 +132,7 @@ export default function Invoices(): React.ReactElement {
 
   const handleBatchExport = useCallback(async () => {
     const ids = selectedRowKeys.map(Number)
-    const result = await window.api.invoices.exportFiles(ids)
+    const result = await api.invoices.exportFiles(ids)
     if (result.success && result.data) msgApi.success(result.data)
     else if (!result.success) msgApi.error('导出失败: ' + (result.error || '未知错误'))
   }, [selectedRowKeys, msgApi])
@@ -140,7 +141,7 @@ export default function Invoices(): React.ReactElement {
   const handleInlineCategorySave = useCallback(async (invoiceId: number, value: string) => {
     const trimmed = value.trim()
     if (trimmed) {
-      const result = await window.api.invoices.update(invoiceId, { category: trimmed })
+      const result = await api.invoices.update(invoiceId, { category: trimmed })
       if (result.success) {
         invalidate()
       }
@@ -156,7 +157,7 @@ export default function Invoices(): React.ReactElement {
       return
     }
     const ids = selectedRowKeys.map(Number)
-    const result = await window.api.invoices.batchUpdateCategory(ids, batchCategoryValue.trim())
+    const result = await api.invoices.batchUpdateCategory(ids, batchCategoryValue.trim())
     if (result.success) {
       msgApi.success(`已更新 ${ids.length} 张发票的分类`)
     } else {
@@ -344,12 +345,12 @@ export default function Invoices(): React.ReactElement {
   const handleImport = useCallback(async () => {
     setImporting(true)
     try {
-      const pathsResult = await window.api.invoices.importFiles()
+      const pathsResult = await api.invoices.importFiles()
       if (!pathsResult.success || !pathsResult.data?.length) {
         setImporting(false)
         return
       }
-      const parseResult = await window.api.invoices.importAndParse(pathsResult.data!)
+      const parseResult = await api.invoices.importAndParse(pathsResult.data!)
       if (parseResult.success && parseResult.data) {
         const { invoices: imported, skipped, failed } = parseResult.data
         if (imported.length > 0) {
@@ -377,7 +378,7 @@ export default function Invoices(): React.ReactElement {
 
   // CSV export
   const handleExportCsv = useCallback(async () => {
-    const result = await window.api.invoices.exportCsv(filters)
+    const result = await api.invoices.exportCsv(filters)
     if (result.success && result.data) {
       msgApi.success(result.data)
     } else if (!result.success) {

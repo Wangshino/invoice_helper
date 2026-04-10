@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
+import { api } from '../lib/api-adapter'
 import { Document, Page, pdfjs } from 'react-pdf'
 import { Button, Space, Spin, Typography } from 'antd'
 import {
@@ -43,7 +44,7 @@ function PdfPreview({ invoice }: { invoice: Invoice }): React.ReactElement {
     setLoading(true)
     setError(false)
     setPdfBase64(null)
-    window.api.invoices.readFileAsBase64(invoice.id).then((res) => {
+    api.invoices.readFileAsBase64(invoice.id).then((res) => {
       if (cancelled) return
       if (res.success && res.data) {
         setPdfBase64(res.data)
@@ -170,7 +171,7 @@ function OfdThumbnail({ invoice }: { invoice: Invoice }): React.ReactElement {
   useEffect(() => {
     let cancelled = false
     setLoading(true)
-    window.api.invoices.extractOfdImages(invoice.id).then((res) => {
+    api.invoices.extractOfdImages(invoice.id).then((res) => {
       if (cancelled) return
       if (res.success && res.data) {
         setImages(res.data)
@@ -405,7 +406,7 @@ function XmlThumbnail({ invoice }: { invoice: Invoice }): React.ReactElement {
   useEffect(() => {
     let cancelled = false
     setLoading(true)
-    window.api.invoices.readFileAsBase64(invoice.id).then((res) => {
+    api.invoices.readFileAsBase64(invoice.id).then((res) => {
       if (cancelled) return
       if (res.success && res.data) {
         try {

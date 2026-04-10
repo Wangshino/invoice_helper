@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import {
   Layout as AntLayout,
   Menu,
@@ -80,7 +81,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
       onOk: async () => {
         setBackupLoading('backup')
         try {
-          const res = await window.api.backup.create()
+          const res = await api.backup.create()
           if (res.success && res.data) {
             message.success(`备份成功: ${res.data}`)
           }
@@ -103,7 +104,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
       onOk: async () => {
         setBackupLoading('restore')
         try {
-          const res = await window.api.backup.restore()
+          const res = await api.backup.restore()
           if (res.success && res.data) {
             message.success('数据恢复成功，应用将重新加载...')
             setTimeout(() => window.location.reload(), 1500)
@@ -119,18 +120,18 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
 
   // Load version
   useEffect(() => {
-    window.api.app.getVersion().then((res) => {
+    api.app.getVersion().then((res) => {
       if (res.success && res.data) setVersion(res.data)
     })
   }, [])
 
   // Listen updater events
   useEffect(() => {
-    const removeStatus = window.api.updater.onStatus((status, info) => {
+    const removeStatus = api.updater.onStatus((status, info) => {
       setUpdateStatus(status)
       if (info) setUpdateInfo(info)
     })
-    const removeProgress = window.api.updater.onProgress((progress) => {
+    const removeProgress = api.updater.onProgress((progress) => {
       setDownloadPercent(progress.percent)
     })
     return () => {
@@ -145,7 +146,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
     setUpdateInfo('')
     setDownloadPercent(0)
     try {
-      await window.api.updater.check()
+      await api.updater.check()
     } catch {
       setUpdateStatus('error')
       setUpdateInfo('检查更新失败')
@@ -156,7 +157,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
 
   const handleDownload = useCallback(async () => {
     try {
-      const res = await window.api.updater.download()
+      const res = await api.updater.download()
       // macOS: 后端直接打开浏览器下载页，前端关闭弹窗
       if (res.success && res.data === 'opened-browser') {
         setUpdateInfo('已打开下载页面，请在浏览器中下载安装')
@@ -169,7 +170,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
   }, [updateStatus])
 
   const handleInstall = useCallback(async () => {
-    await window.api.updater.install()
+    await api.updater.install()
   }, [])
 
   // Update status config
@@ -450,7 +451,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
             type="link"
             icon={<BugOutlined />}
             style={{ fontSize: 13, color: token.colorTextSecondary }}
-            onClick={() => window.api.app.openExternal(ISSUES_URL)}
+            onClick={() => api.app.openExternal(ISSUES_URL)}
           >
             反馈问题
           </Button>
@@ -458,7 +459,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
             type="link"
             icon={<GithubOutlined />}
             style={{ fontSize: 13, color: token.colorTextSecondary }}
-            onClick={() => window.api.app.openExternal(REPO_URL)}
+            onClick={() => api.app.openExternal(REPO_URL)}
           >
             GitHub
           </Button>

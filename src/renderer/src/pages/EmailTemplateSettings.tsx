@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import { App, Button, Card, Input, Space, Typography, Divider, Dropdown, Spin } from 'antd'
 import { SaveOutlined, UndoOutlined, PlusOutlined } from '@ant-design/icons'
 import { useEditor, EditorContent } from '@tiptap/react'
@@ -59,7 +60,7 @@ export default function EmailTemplateSettings(): React.ReactElement {
   // 加载已保存的模板
   useEffect(() => {
     async function load(): Promise<void> {
-      const result = await window.api.settings.get('reimbursement_email_template')
+      const result = await api.settings.get('reimbursement_email_template')
       if (result.success && result.data) {
         try {
           const saved = JSON.parse(result.data) as EmailTemplateData
@@ -88,7 +89,7 @@ export default function EmailTemplateSettings(): React.ReactElement {
     try {
       const bodyTemplate = editor?.getHTML() ?? DEFAULT_EMAIL_TEMPLATE.bodyTemplate
       const template: EmailTemplateData = { subjectTemplate, bodyTemplate }
-      const result = await window.api.settings.set(
+      const result = await api.settings.set(
         'reimbursement_email_template',
         JSON.stringify(template)
       )

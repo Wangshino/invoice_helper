@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import {
   App,
   Button,
@@ -61,7 +62,7 @@ export default function EmailSettings(): React.ReactElement {
 
   const loadAccounts = useCallback(async () => {
     setLoading(true)
-    const result = await window.api.emailAccounts.getAll()
+    const result = await api.emailAccounts.getAll()
     if (result.success && result.data) {
       setAccounts(result.data)
     }
@@ -135,7 +136,7 @@ export default function EmailSettings(): React.ReactElement {
       if (editingId) {
         const updateParams: Record<string, unknown> = { ...params }
         if (!updateParams.password) delete updateParams.password
-        const result = await window.api.emailAccounts.update(editingId, updateParams)
+        const result = await api.emailAccounts.update(editingId, updateParams)
         if (result.success) {
           message.success('更新成功')
           setModalOpen(false)
@@ -144,7 +145,7 @@ export default function EmailSettings(): React.ReactElement {
           message.error('更新失败: ' + (result.error || '未知错误'))
         }
       } else {
-        const result = await window.api.emailAccounts.create(params)
+        const result = await api.emailAccounts.create(params)
         if (result.success) {
           message.success('添加成功')
           setModalOpen(false)
@@ -159,7 +160,7 @@ export default function EmailSettings(): React.ReactElement {
   }
 
   const handleDelete = async (id: number): Promise<void> => {
-    const result = await window.api.emailAccounts.remove(id)
+    const result = await api.emailAccounts.remove(id)
     if (result.success) {
       message.success('删除成功')
       loadAccounts()
@@ -174,7 +175,7 @@ export default function EmailSettings(): React.ReactElement {
       setTesting(true)
       if (editingId) {
         // 编辑模式: 用已存储的密码测试
-        const result = await window.api.emailAccounts.testConnectionById(editingId)
+        const result = await api.emailAccounts.testConnectionById(editingId)
         if (result.success && result.data) {
           message.success('连接测试成功')
         } else {
@@ -183,7 +184,7 @@ export default function EmailSettings(): React.ReactElement {
       } else {
         // 创建模式: 用表单中的密码测试
         const values = await form.validateFields(['email', 'imapHost', 'imapPort', 'password'])
-        const result = await window.api.emailAccounts.testConnection({
+        const result = await api.emailAccounts.testConnection({
           name: '',
           email: values.email,
           imapHost: values.imapHost,
@@ -211,10 +212,10 @@ export default function EmailSettings(): React.ReactElement {
       setLoadingFolders(true)
       let result
       if (editingId) {
-        result = await window.api.emailAccounts.listFoldersById(editingId)
+        result = await api.emailAccounts.listFoldersById(editingId)
       } else {
         const values = await form.validateFields(['email', 'imapHost', 'imapPort', 'password'])
-        result = await window.api.emailAccounts.listFolders({
+        result = await api.emailAccounts.listFolders({
           imapHost: values.imapHost,
           imapPort: values.imapPort,
           email: values.email,

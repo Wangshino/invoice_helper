@@ -1,4 +1,5 @@
 import { useState, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import {
   App,
   Button,
@@ -55,12 +56,12 @@ export default function InvoiceDetailModal({
   const [editLoading, setEditLoading] = useState(false)
 
   const handleOpenFile = useCallback(async (id: number) => {
-    const result = await window.api.invoices.openFile(id)
+    const result = await api.invoices.openFile(id)
     if (!result.success) message.error('打开文件失败')
   }, [message])
 
   const handleExportSingle = useCallback(async (id: number) => {
-    const result = await window.api.invoices.exportFiles([id])
+    const result = await api.invoices.exportFiles([id])
     if (result.success && result.data) message.success(result.data)
   }, [message])
 
@@ -113,7 +114,7 @@ export default function InvoiceDetailModal({
         invoiceContent: values.invoiceContent || undefined,
         category: values.category || undefined
       }
-      const result = await window.api.invoices.update(invoice.id, params)
+      const result = await api.invoices.update(invoice.id, params)
       if (result.success) {
         message.success('发票信息已更新')
         setEditing(false)

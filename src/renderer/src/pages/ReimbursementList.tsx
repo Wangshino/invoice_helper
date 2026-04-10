@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import {
   App,
   Button,
@@ -82,7 +83,7 @@ export default function ReimbursementList(): React.ReactElement {
   const loadList = useCallback(async () => {
     setLoading(true)
     const filters = statusFilter !== 'all' ? { status: statusFilter } : {}
-    const result = await window.api.reimbursements.getAll(filters, reimbPagination)
+    const result = await api.reimbursements.getAll(filters, reimbPagination)
     if (result.success && result.data) {
       const data = result.data
       if ('items' in data) {
@@ -100,7 +101,7 @@ export default function ReimbursementList(): React.ReactElement {
 
   // Load sent emails
   const loadSentEmails = useCallback(async () => {
-    const result = await window.api.sentEmails.getAll()
+    const result = await api.sentEmails.getAll()
     if (result.success && result.data) {
       setSentEmails(result.data)
     }
@@ -117,7 +118,7 @@ export default function ReimbursementList(): React.ReactElement {
   }, [activeTab, loadSentEmails])
 
   const handleDelete = async (id: number): Promise<void> => {
-    const result = await window.api.reimbursements.remove(id)
+    const result = await api.reimbursements.remove(id)
     if (result.success) {
       message.success('删除成功')
       loadList()
@@ -127,7 +128,7 @@ export default function ReimbursementList(): React.ReactElement {
   }
 
   const handleViewDetail = async (id: number): Promise<void> => {
-    const result = await window.api.reimbursements.getById(id)
+    const result = await api.reimbursements.getById(id)
     if (result.success && result.data) {
       setDetailData(result.data)
       setDetailOpen(true)
@@ -139,7 +140,7 @@ export default function ReimbursementList(): React.ReactElement {
   // ===================== Send Modal =====================
 
   const loadTemplate = useCallback(async () => {
-    const result = await window.api.settings.get('reimbursement_email_template')
+    const result = await api.settings.get('reimbursement_email_template')
     if (result.success && result.data) {
       try {
         return JSON.parse(result.data) as EmailTemplateData
@@ -160,7 +161,7 @@ export default function ReimbursementList(): React.ReactElement {
     setSendSubject(tmpl.subjectTemplate)
     setSendBody(tmpl.bodyTemplate)
 
-    const previewResult = await window.api.reimbursements.previewEmail(record.id, {
+    const previewResult = await api.reimbursements.previewEmail(record.id, {
       customSubject: tmpl.subjectTemplate,
       customBody: tmpl.bodyTemplate
     })
@@ -173,7 +174,7 @@ export default function ReimbursementList(): React.ReactElement {
 
   const handleUpdatePreview = async (subject: string, body: string): Promise<void> => {
     if (!sendTarget) return
-    const previewResult = await window.api.reimbursements.previewEmail(sendTarget.id, {
+    const previewResult = await api.reimbursements.previewEmail(sendTarget.id, {
       customSubject: subject,
       customBody: body
     })
@@ -195,7 +196,7 @@ export default function ReimbursementList(): React.ReactElement {
     }
     setSending(true)
     try {
-      const result = await window.api.reimbursements.sendEmail(
+      const result = await api.reimbursements.sendEmail(
         sendTarget.id,
         sendEmailTo.trim(),
         { customSubject: sendSubject, customBody: sendBody }
@@ -215,7 +216,7 @@ export default function ReimbursementList(): React.ReactElement {
   // ===================== Sent Email History =====================
 
   const handleDeleteSentEmail = async (id: number): Promise<void> => {
-    const result = await window.api.sentEmails.remove(id)
+    const result = await api.sentEmails.remove(id)
     if (result.success) {
       message.success('已删除')
       loadSentEmails()
@@ -223,7 +224,7 @@ export default function ReimbursementList(): React.ReactElement {
   }
 
   const handleClearHistory = async (): Promise<void> => {
-    const result = await window.api.sentEmails.clearAll()
+    const result = await api.sentEmails.clearAll()
     if (result.success) {
       message.success('已清空发送历史')
       loadSentEmails()

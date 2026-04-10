@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import { useShallow } from 'zustand/react/shallow'
 import {
   App,
@@ -65,7 +66,7 @@ export default function Dashboard(): React.ReactElement {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const reimbRes = await window.api.reimbursements.countByStatus()
+      const reimbRes = await api.reimbursements.countByStatus()
       if (reimbRes.success && reimbRes.data) setReimburseStats(reimbRes.data)
       await Promise.all([loadInvoices(), loadStats(), loadCategories()])
     } catch {

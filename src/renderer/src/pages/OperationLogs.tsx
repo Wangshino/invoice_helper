@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api-adapter'
 import { Timeline, Select, Spin, Empty, Tag, Typography, theme, Card, Button, Modal, App } from 'antd'
 import {
   FileTextOutlined,
@@ -73,7 +74,7 @@ export default function OperationLogs(): React.ReactElement {
 
   const fetchLogs = useCallback(async () => {
     setLoading(true)
-    const res = await window.api.operationLogs.getRecent(200)
+    const res = await api.operationLogs.getRecent(200)
     if (res.success && res.data) {
       setLogs(res.data)
     }
@@ -119,7 +120,7 @@ export default function OperationLogs(): React.ReactElement {
                 okButtonProps: { danger: true },
                 cancelText: '取消',
                 onOk: async () => {
-                  const res = await window.api.operationLogs.clearAll()
+                  const res = await api.operationLogs.clearAll()
                   if (res.success) {
                     message.success('操作日志已清除')
                     fetchLogs()

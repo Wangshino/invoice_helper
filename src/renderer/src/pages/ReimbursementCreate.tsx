@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect } from 'react'
+import { api } from '../lib/api-adapter'
 import {
   App,
   Button,
@@ -54,7 +55,7 @@ export default function ReimbursementCreate(): React.ReactElement {
     const loadEditData = async () => {
       setLoadingEdit(true)
       try {
-        const result = await window.api.reimbursements.getById(Number(editId))
+        const result = await api.reimbursements.getById(Number(editId))
         if (result.success && result.data) {
           const reimb = result.data as Reimbursement
           form.setFieldsValue({
@@ -96,7 +97,7 @@ export default function ReimbursementCreate(): React.ReactElement {
       try {
         const ids = invoiceIdsParam.split(',').map(Number)
         // Load each invoice
-        const invoicePromises = ids.map(id => window.api.invoices.getById(id))
+        const invoicePromises = ids.map(id => api.invoices.getById(id))
         const results = await Promise.all(invoicePromises)
         const invoices = results
           .filter(r => r.success && r.data)
@@ -138,7 +139,7 @@ export default function ReimbursementCreate(): React.ReactElement {
     setMatchResults([])
     setSelectedPlan(null)
     try {
-      const result = await window.api.matching.findBestCombinations(Number(targetAmount))
+      const result = await api.matching.findBestCombinations(Number(targetAmount))
       if (result.success && result.data) {
         setMatchResults(result.data)
         if (result.data.length === 0) {
@@ -171,7 +172,7 @@ export default function ReimbursementCreate(): React.ReactElement {
       }
 
       if (isEditMode && editId) {
-        const result = await window.api.reimbursements.update(Number(editId), params)
+        const result = await api.reimbursements.update(Number(editId), params)
         if (result.success) {
           message.success('报销单已更新')
           if (navigateAfter) {
@@ -181,7 +182,7 @@ export default function ReimbursementCreate(): React.ReactElement {
           message.error('更新失败: ' + (result.error || '未知错误'))
         }
       } else {
-        const result = await window.api.reimbursements.create(params)
+        const result = await api.reimbursements.create(params)
         if (result.success) {
           message.success('报销单已保存为草稿')
           if (navigateAfter) {

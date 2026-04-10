@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { api } from '../lib/api-adapter'
 import type { Invoice, InvoiceFilters } from '../../../shared/types'
 
 interface InvoiceStore {
@@ -40,7 +41,7 @@ export const useInvoiceStore = create<InvoiceStore>((set, get) => ({
   loadInvoices: async () => {
     set({ loading: true })
     const { filters, pagination } = get()
-    const result = await window.api.invoices.getAll(filters, pagination)
+    const result = await api.invoices.getAll(filters, pagination)
     if (result.success && result.data) {
       const data = result.data
       if ('items' in data) {
@@ -53,12 +54,12 @@ export const useInvoiceStore = create<InvoiceStore>((set, get) => ({
   },
 
   loadCategories: async () => {
-    const result = await window.api.invoices.getCategories()
+    const result = await api.invoices.getCategories()
     if (result.success && result.data) set({ categories: result.data })
   },
 
   loadStats: async () => {
-    const result = await window.api.invoices.countByStatus()
+    const result = await api.invoices.countByStatus()
     if (result.success && result.data) set({ stats: result.data })
   },
 

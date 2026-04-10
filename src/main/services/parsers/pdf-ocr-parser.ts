@@ -6,7 +6,6 @@
  */
 
 import { BrowserWindow } from 'electron'
-import Tesseract from 'tesseract.js'
 import type { ParsedInvoice, TextBlock } from './types'
 import { parseNum, normalizeDate } from './utils'
 import {
@@ -58,6 +57,7 @@ async function pdfToImage(pdfBuffer: Buffer): Promise<Buffer> {
 async function ocrImage(imageBuffer: Buffer): Promise<TextBlock[]> {
   console.log('[pdf-ocr] 开始 OCR 识别...')
 
+  const Tesseract = await import('tesseract.js')
   const result = await Tesseract.recognize(imageBuffer, 'chi_sim+eng', {
     logger: m => {
       if (m.status === 'recognizing text') {

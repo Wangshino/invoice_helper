@@ -5,7 +5,6 @@
  * 当文本为空（扫描件/图片 PDF）时自动降级到 OCR，字段严重缺失时回退到文本正则。
  */
 
-import { PDFExtract } from 'pdf.js-extract'
 import type { ParsedInvoice, TextBlock, RegionText } from './types'
 import { parseNum } from './utils'
 import {
@@ -16,7 +15,6 @@ import {
   regionToText,
 } from './region-extractor'
 import { parsePdfText } from './pdf-text-parser'
-import { parsePdfOcr } from './pdf-ocr-parser'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type PDFExtractText = any
@@ -106,7 +104,8 @@ function cleanCompanyName(name: string): string {
 export async function parsePdf(buffer: Buffer): Promise<ParsedInvoice> {
   console.log('[parsePdf] ====== 坐标定位解析开始 ======')
 
-  // Step 1: 提取文字块
+  // Step 1: 动态加载 pdf.js-extract 并提取文字块
+  const { PDFExtract } = await import('pdf.js-extract')
   const pdfExtract = new PDFExtract()
   let extractResult
   try {
@@ -146,6 +145,7 @@ export async function parsePdf(buffer: Buffer): Promise<ParsedInvoice> {
   if (!hasSufficientText(allBlocks)) {
     console.warn('[parsePdf] 提取文字过少（可能是扫描件），降级到 OCR')
     try {
+      const { parsePdfOcr } = await import('./pdf-ocr-parser')
       return await parsePdfOcr(buffer)
     } catch (ocrErr) {
       console.warn('[parsePdf] OCR 也失败，回退到文本正则:', ocrErr)

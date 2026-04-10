@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   App,
   Button,
@@ -31,7 +32,7 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
 import { useNavigate } from 'react-router-dom'
-import type { Invoice } from '../../../shared/types'
+import type { Invoice, InvoiceFilters } from '../../../shared/types'
 import InvoiceDetailModal from '../components/InvoiceDetailModal'
 import { useInvoiceStore } from '../stores/invoice-store'
 
@@ -50,7 +51,14 @@ export default function Invoices(): React.ReactElement {
     invoices, total, filters, pagination, loading, categories, stats,
     setFilters: storeSetFilters, setPagination: storeSetPagination,
     loadInvoices, loadCategories, loadStats, invalidate
-  } = useInvoiceStore()
+  } = useInvoiceStore(useShallow(s => ({
+    invoices: s.invoices, total: s.total, filters: s.filters,
+    pagination: s.pagination, loading: s.loading,
+    categories: s.categories, stats: s.stats,
+    setFilters: s.setFilters, setPagination: s.setPagination,
+    loadInvoices: s.loadInvoices, loadCategories: s.loadCategories,
+    loadStats: s.loadStats, invalidate: s.invalidate,
+  })))
 
   const [detailOpen, setDetailOpen] = useState(false)
   const [detailInvoice, setDetailInvoice] = useState<Invoice | null>(null)
@@ -65,6 +73,13 @@ export default function Invoices(): React.ReactElement {
   const [editingCategoryId, setEditingCategoryId] = useState<number | null>(null)
   const [editingCategoryValue, setEditingCategoryValue] = useState('')
   const categoryInputRef = useRef<any>(null)
+
+  // Debounced filter update: update local state immediately, delay IPC query
+  const debounceRef = useRef<ReturnType<typeof setTimeout>>(null)
+  const setFiltersDebounced = useCallback((next: InvoiceFilters) => {
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+    debounceRef.current = setTimeout(() => storeSetFilters(next), 300)
+  }, [storeSetFilters])
 
   // Initial data load
   useEffect(() => {
@@ -316,7 +331,7 @@ export default function Invoices(): React.ReactElement {
         </Space>
       )
     }
-  ], [handleDelete, handleOpenFile, handleExportSingle, editingCategoryId, editingCategoryValue, categories, handleInlineCategorySave])
+  ], [handleDelete, handleOpenFile, handleExportSingle, editingCategoryId, categories, handleInlineCategorySave])
 
   // Auto-focus category input when editing
   useEffect(() => {
@@ -475,7 +490,7 @@ export default function Invoices(): React.ReactElement {
             prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
             allowClear
             value={filters.keyword}
-            onChange={(e) => storeSetFilters({ ...filters, keyword: e.target.value })}
+            onChange={(e) => setFiltersDebounced({ ...filters, keyword: e.target.value })}
           />
           <InputNumber
             style={{ width: 100 }}
@@ -483,7 +498,7 @@ export default function Invoices(): React.ReactElement {
             min={0}
             precision={2}
             value={filters.amountFrom}
-            onChange={(v) => storeSetFilters({ ...filters, amountFrom: v ?? undefined })}
+            onChange={(v) => setFiltersDebounced({ ...filters, amountFrom: v ?? undefined })}
           />
           <Text type="secondary">-</Text>
           <InputNumber
@@ -492,14 +507,14 @@ export default function Invoices(): React.ReactElement {
             min={0}
             precision={2}
             value={filters.amountTo}
-            onChange={(v) => storeSetFilters({ ...filters, amountTo: v ?? undefined })}
+            onChange={(v) => setFiltersDebounced({ ...filters, amountTo: v ?? undefined })}
           />
           <Input
             style={{ width: 140 }}
             placeholder="购方名称"
             allowClear
             value={filters.buyerName}
-            onChange={(e) => storeSetFilters({ ...filters, buyerName: e.target.value })}
+            onChange={(e) => setFiltersDebounced({ ...filters, buyerName: e.target.value })}
           />
         </Space>
       </Card>

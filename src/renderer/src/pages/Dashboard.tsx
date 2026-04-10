@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   App,
   Card,
@@ -48,7 +49,11 @@ export default function Dashboard(): React.ReactElement {
   const {
     invoices: storeInvoices, stats: invoiceStats, categories,
     loadInvoices, loadStats, loadCategories, invalidate
-  } = useInvoiceStore()
+  } = useInvoiceStore(useShallow(s => ({
+    invoices: s.invoices, stats: s.stats, categories: s.categories,
+    loadInvoices: s.loadInvoices, loadStats: s.loadStats,
+    loadCategories: s.loadCategories, invalidate: s.invalidate,
+  })))
 
   const [reimburseStats, setReimburseStats] = useState<{ status: string; count: number; totalAmount: number }[]>([])
   const [loading, setLoading] = useState(true)

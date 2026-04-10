@@ -202,6 +202,9 @@ export function initDatabase(): void {
   db.pragma('journal_mode = WAL')
   db.pragma('foreign_keys = ON')
   db.pragma('busy_timeout = 5000')
+  db.pragma('synchronous = NORMAL')   // WAL模式下安全且大幅减少fsync
+  db.pragma('cache_size = -64000')    // 64MB页缓存（负值=KB）
+  db.pragma('temp_store = MEMORY')    // 临时表/索引放内存
 
   runMigrations()
   console.log('[Database] Initialized at:', dbPath)

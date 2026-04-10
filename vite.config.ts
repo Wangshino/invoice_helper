@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { resolve } from 'path'
 
 export default defineConfig({
+  root: 'src/renderer',
   plugins: [react()],
   resolve: {
     alias: {
@@ -12,7 +13,8 @@ export default defineConfig({
   },
   base: './',
   build: {
-    outDir: 'dist',
+    outDir: resolve(__dirname, 'dist'),
+    emptyOutDir: true,
   },
   server: {
     port: 5173,

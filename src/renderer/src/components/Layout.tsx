@@ -159,7 +159,7 @@ export default function Layout({ children }: LayoutProps): React.ReactElement {
     try {
       const res = await api.updater.download()
       // macOS: 后端直接打开浏览器下载页，前端关闭弹窗
-      if (res.success && res.data === 'opened-browser') {
+      if (res.success && (res.data as unknown) === 'opened-browser') {
         setUpdateInfo('已打开下载页面，请在浏览器中下载安装')
         setTimeout(() => setAboutOpen(false), 2000)
       }

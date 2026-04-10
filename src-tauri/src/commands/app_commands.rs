@@ -1,4 +1,4 @@
-use crate::errors::AppResult;
+use crate::errors::{AppError, AppResult};
 
 #[tauri::command]
 pub fn get_version(app: tauri::AppHandle) -> AppResult<String> {
@@ -7,8 +7,19 @@ pub fn get_version(app: tauri::AppHandle) -> AppResult<String> {
 }
 
 #[tauri::command]
-pub async fn open_external(app: tauri::AppHandle, url: String) -> AppResult<()> {
-    tauri::opener::open(&app, url, None::<&str>)
-        .map_err(|e| crate::errors::AppError::Custom(e.to_string()))?;
-    Ok(())
+pub async fn open_external(_app: tauri::AppHandle, url: String) -> AppResult<()> {
+    let result = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(&url).spawn()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(&url).spawn()
+    };
+
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(AppError::Custom(format!("Failed to open URL: {}", e))),
+    }
 }

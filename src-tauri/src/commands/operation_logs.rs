@@ -1,12 +1,38 @@
 use crate::errors::AppResult;
 use crate::models::OperationLog;
+use crate::services::db;
 
-#[tauri::command]
-pub fn get_recent() -> AppResult<Vec<OperationLog>> {
-    Ok(vec![])
+#[tauri::command(rename_all = "camelCase")]
+pub fn operation_logs_get_recent() -> AppResult<Vec<OperationLog>> {
+    db::with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, action, target_type, target_id, detail, created_at
+             FROM operation_logs
+             ORDER BY created_at DESC
+             LIMIT 100",
+        )?;
+
+        let logs = stmt
+            .query_map([], |row| {
+                Ok(OperationLog {
+                    id: row.get(0)?,
+                    action: row.get(1)?,
+                    target_type: row.get(2)?,
+                    target_id: row.get(3)?,
+                    detail: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(logs)
+    })
 }
 
-#[tauri::command]
-pub fn clear_all() -> AppResult<()> {
-    Ok(())
+#[tauri::command(rename_all = "camelCase")]
+pub fn operation_logs_clear_all() -> AppResult<()> {
+    db::with_conn(|conn| {
+        conn.execute("DELETE FROM operation_logs", [])?;
+        Ok(())
+    })
 }

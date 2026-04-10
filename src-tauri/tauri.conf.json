@@ -10,7 +10,6 @@
     "beforeBuildCommand": "npm run build:vite"
   },
   "app": {
-    "title": "发票管理助手",
     "windows": [
       {
         "title": "发票管理助手",

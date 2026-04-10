@@ -1,0 +1,2 @@
+ALTER TABLE email_accounts ADD COLUMN mail_folder TEXT NOT NULL DEFAULT 'INBOX';
+ALTER TABLE email_accounts ADD COLUMN sync_limit INTEGER NOT NULL DEFAULT 200;

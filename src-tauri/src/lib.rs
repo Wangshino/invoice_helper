@@ -38,6 +38,7 @@ pub fn run() {
             commands::invoices::invoices_batch_rename,
             commands::invoices::invoices_open_file,
             commands::invoices::invoices_read_file_as_base64,
+            commands::invoices::invoices_extract_ofd_images,
             commands::invoices::invoices_import_files,
             commands::invoices::invoices_import_and_parse,
             commands::invoices::invoices_parse_file,

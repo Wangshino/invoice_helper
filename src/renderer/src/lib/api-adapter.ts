@@ -99,9 +99,9 @@ export const api = {
       return invokeAsResult('invoices_read_file_as_base64', { id })
     },
 
-    // OFD image extraction — not yet implemented in Tauri backend
-    extractOfdImages(_id: number): Promise<IpcResult<string[]>> {
-      return Promise.resolve({ success: true, data: [] })
+    /** Images embedded in an OFD invoice, as data URLs. */
+    extractOfdImages(id: number): Promise<IpcResult<string[]>> {
+      return invokeAsResult('invoices_extract_ofd_images', { id })
     },
 
     batchDelete(ids: number[]): Promise<IpcResult<void>> {

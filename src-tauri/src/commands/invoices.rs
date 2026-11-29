@@ -782,6 +782,33 @@ pub fn invoices_read_file_as_base64(id: i64) -> AppResult<String> {
     Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes))
 }
 
+/// Return the images embedded in an OFD invoice as data URLs, for the in-app preview.
+#[tauri::command]
+pub fn invoices_extract_ofd_images(id: i64) -> AppResult<Vec<String>> {
+    let (file_path, file_type): (String, String) = with_conn(|conn| {
+        let row = conn
+            .query_row(
+                "SELECT file_path, file_type FROM invoices WHERE id = ?1",
+                rusqlite::params![id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        row.ok_or_else(|| AppError::NotFound(format!("Invoice with id {id} not found")))
+    })?;
+
+    if file_type != "ofd" {
+        return Ok(Vec::new());
+    }
+    let data = std::fs::read(&file_path)?;
+    match crate::services::parsers::ofd::extract_images(&data) {
+        Ok(images) => Ok(images),
+        Err(e) => {
+            log::warn!("[invoices] Could not extract images from OFD '{file_path}': {e}");
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// Open a native file-picker dialog and return the selected file paths.
 ///
 /// TODO: Implement using `tauri-plugin-dialog`:

@@ -21,6 +21,104 @@ use std::io::Read as IoRead;
 use zip::read::ZipArchive;
 
 // =========================================================================
+// Embedded images (used to preview OFD invoices)
+// =========================================================================
+
+/// Largest image that will be read from an archive, in bytes.
+const MAX_IMAGE_SIZE: u64 = 64 * 1024 * 1024;
+
+use base64::Engine as _;
+
+/// MIME type guessed from a file extension.
+fn mime_for_extension(name: &str) -> Option<&'static str> {
+    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "bmp" => Some("image/bmp"),
+        "gif" => Some("image/gif"),
+        "tif" | "tiff" => Some("image/tiff"),
+        _ => None,
+    }
+}
+
+/// MIME type guessed from the first bytes of an image.
+fn mime_for_bytes(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        Some("image/jpeg")
+    } else if data.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if data.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// The images embedded in an OFD document, as `data:<mime>;base64,…` URLs.
+///
+/// An OFD invoice is usually a full-page scan plus a seal. Images are returned in
+/// archive order: first every file with an image extension; if there is none, the
+/// files below a `Res/` folder are identified by their first bytes instead.
+pub fn extract_images(data: &[u8]) -> Result<Vec<String>, String> {
+    let mut archive = ZipArchive::new(std::io::Cursor::new(data))
+        .map_err(|e| format!("Failed to open OFD as ZIP archive: {e}"))?;
+
+    let read_image = |entry: &mut zip::read::ZipFile<'_>| -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        entry
+            .take(MAX_IMAGE_SIZE)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed to read image: {e}"))?;
+        Ok(bytes)
+    };
+
+    let mut images = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("Failed to read ZIP entry {index}: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(mime) = mime_for_extension(entry.name()) else { continue };
+        images.push(data_url(mime, &read_image(&mut entry)?));
+    }
+
+    if images.is_empty() {
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|e| format!("Failed to read ZIP entry {index}: {e}"))?;
+            if entry.is_dir() || entry.size() <= 100 {
+                continue;
+            }
+            let lower_name = entry.name().to_ascii_lowercase();
+            if !under_resource_folder(&lower_name) {
+                continue;
+            }
+            let bytes = read_image(&mut entry)?;
+            if let Some(mime) = mime_for_bytes(&bytes) {
+                images.push(data_url(mime, &bytes));
+            }
+        }
+    }
+
+    Ok(images)
+}
+
+/// Whether a file sits in a resource folder such as `Res`, `PublicRes` or `DocumentRes`.
+///
+/// The Electron build matched a literal `/Res/` only, which missed the other
+/// folder names the OFD standard uses.
+fn under_resource_folder(lower_case_name: &str) -> bool {
+    let mut folders: Vec<&str> = lower_case_name.split('/').filter(|p| !p.is_empty()).collect();
+    folders.pop(); // the file name itself
+    folders.iter().any(|folder| folder.ends_with("res"))
+}
+
+// =========================================================================
 // Tag lookup tables
 // =========================================================================
 
@@ -1227,4 +1325,90 @@ fn extract_iso_date(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in entries {
+            writer.start_file(*name, SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut writer, content).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// Pad an image past the 100-byte threshold the content-sniffing fallback applies.
+    fn image(bytes: &[u8]) -> Vec<u8> {
+        bytes.iter().copied().chain(std::iter::repeat(0).take(120)).collect()
+    }
+
+    #[test]
+    fn images_with_an_extension_are_returned_in_archive_order() {
+        let ofd = archive(&[
+            ("OFD.xml", b"<ofd:OFD/>"),
+            ("Doc_0/Pages/Page_0/Res/page.jpg", &image(JPEG)),
+            ("Doc_0/Document.xml", b"<ofd:Document/>"),
+            ("Doc_0/Res/seal.png", &image(PNG)),
+            ("Doc_0/Res/note.txt", b"not an image"),
+        ]);
+        let images = extract_images(&ofd).unwrap();
+        assert_eq!(images.len(), 2);
+        assert!(images[0].starts_with("data:image/jpeg;base64,/9j/"), "{}", &images[0][..30.min(images[0].len())]);
+        assert!(images[1].starts_with("data:image/png;base64,iVBOR"));
+    }
+
+    #[test]
+    fn images_without_an_extension_are_found_in_resource_folders() {
+        let ofd = archive(&[
+            ("OFD.xml", b"<ofd:OFD/>"),
+            ("Doc_0/PublicRes/scan_0001", &image(PNG)),
+            ("Doc_0/Res/seal", &image(JPEG)),
+            ("Doc_0/Pages/Page_0/Content.xml", b"<ofd:Content/>"),
+            ("Doc_0/Attachments/logo", &image(JPEG)),
+            ("Doc_0/Res/tiny", JPEG),
+            ("Doc_0/Res/unknown.bin", b"not an image at all, just some bytes that are long enough"),
+        ]);
+        let images = extract_images(&ofd).unwrap();
+        // Only files below a resource folder count, only recognisable images, not tiny ones.
+        assert_eq!(images.len(), 2, "unexpected image count");
+        assert!(images[0].starts_with("data:image/png;base64,"));
+        assert!(images[1].starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[test]
+    fn resource_folders_are_recognised_by_name() {
+        assert!(under_resource_folder("doc_0/res/seal"));
+        assert!(under_resource_folder("doc_0/publicres/scan"));
+        assert!(under_resource_folder("doc_0/pages/page_0/documentres/1.png"));
+        assert!(!under_resource_folder("doc_0/attachments/logo"));
+        assert!(!under_resource_folder("res.txt"));
+        assert!(!under_resource_folder("ofd.xml"));
+    }
+
+    #[test]
+    fn a_document_without_images_yields_nothing_and_bad_input_is_an_error() {
+        let ofd = archive(&[("OFD.xml", b"<ofd:OFD/>"), ("Doc_0/Document.xml", b"<ofd:Document/>")]);
+        assert!(extract_images(&ofd).unwrap().is_empty());
+        assert!(extract_images(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn mime_types_are_recognised_by_name_and_by_bytes() {
+        assert_eq!(mime_for_extension("a.PNG"), Some("image/png"));
+        assert_eq!(mime_for_extension("photo.JPEG"), Some("image/jpeg"));
+        assert_eq!(mime_for_extension("x.bmp"), Some("image/bmp"));
+        assert_eq!(mime_for_extension("x.tif"), Some("image/tiff"));
+        assert_eq!(mime_for_extension("x.xml"), None);
+        assert_eq!(mime_for_extension("noext"), None);
+        assert_eq!(mime_for_bytes(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(mime_for_bytes(b"BM......"), Some("image/bmp"));
+        assert_eq!(mime_for_bytes(b"<?xml"), None);
+    }
 }

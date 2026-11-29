@@ -77,7 +77,30 @@ jobs:
       # Runs on every platform, so Windows-specific code is at least executed
       # there. --locked keeps the build identical to the committed Cargo.lock.
       - name: Run Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+        id: rust-tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib 2>&1 | tee rust-tests.log
+
+      # Copies the failures into annotations, which are readable without opening
+      # the log (and through the public API for a public repository).
+      - name: Report test failures
+        if: failure() && steps.rust-tests.outcome == 'failure'
+        shell: bash
+        run: |
+          grep -E '^test .* \.\.\. FAILED$' rust-tests.log \
+            | sed -E 's/^test (.*) \.\.\. FAILED$/::error title=Failing test::\1/' \
+            | head -25 || true
+          # Each panic or compile error, with the lines that follow it.
+          awk '
+            /panicked at |^error(\[E[0-9]+\])?: / { grab = 1; n = 0; msg = $0; next }
+            grab {
+              if ($0 == "" || n >= 10) { print "::error::" msg; grab = 0 }
+              else { msg = msg " | " $0; n++ }
+            }
+            END { if (grab) print "::error::" msg }
+          ' rust-tests.log | cut -c1-1800 | head -15 || true
 
       - name: Build the app
         uses: tauri-apps/tauri-action@v1

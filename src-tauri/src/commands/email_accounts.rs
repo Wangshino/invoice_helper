@@ -76,6 +76,8 @@ pub fn email_accounts_create(params: CreateEmailAccountParams) -> AppResult<Emai
         let smtp_port = params.smtp_port.unwrap_or(465);
         let mail_folder = params.mail_folder.unwrap_or_else(|| "INBOX".to_string());
         let sync_limit = params.sync_limit.unwrap_or(200);
+        let encrypted_password = crate::services::crypto::encrypt(&params.password)
+            .map_err(AppError::Custom)?;
 
         conn.execute(
             "INSERT INTO email_accounts (name, email, imap_host, imap_port, smtp_host, smtp_port, password, mail_folder, sync_limit)
@@ -87,7 +89,7 @@ pub fn email_accounts_create(params: CreateEmailAccountParams) -> AppResult<Emai
                 imap_port,
                 params.smtp_host,
                 smtp_port,
-                params.password,
+                encrypted_password,
                 mail_folder,
                 sync_limit,
             ],
@@ -173,9 +175,11 @@ pub fn email_accounts_update(id: i64, params: UpdateEmailAccountParams) -> AppRe
             )?;
         }
         if let Some(password) = &params.password {
+            let encrypted_password =
+                crate::services::crypto::encrypt(password).map_err(AppError::Custom)?;
             conn.execute(
                 "UPDATE email_accounts SET password = ?1 WHERE id = ?2",
-                rusqlite::params![password, id],
+                rusqlite::params![encrypted_password, id],
             )?;
         }
         if let Some(mail_folder) = &params.mail_folder {
@@ -261,7 +265,7 @@ pub async fn email_accounts_test_connection_by_id(id: i64) -> AppResult<bool> {
         Ok(account)
     })?;
 
-    let password = crate::services::crypto::decrypt(&encrypted_password)
+    let password = crate::services::crypto::decrypt_secret(&encrypted_password)
         .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
 
     crate::services::email::imap::test_imap_connection(&host, port as u16, &email, &password)
@@ -305,7 +309,7 @@ pub async fn email_accounts_sync_emails(
         })?;
 
     // 2. Decrypt password
-    let password = crate::services::crypto::decrypt(&encrypted_password)
+    let password = crate::services::crypto::decrypt_secret(&encrypted_password)
         .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
 
     // 3. Determine download directory
@@ -570,7 +574,7 @@ pub async fn email_accounts_list_folders_by_id(id: i64) -> AppResult<Vec<String>
         Ok(account)
     })?;
 
-    let password = crate::services::crypto::decrypt(&encrypted_password)
+    let password = crate::services::crypto::decrypt_secret(&encrypted_password)
         .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
 
     let folders =

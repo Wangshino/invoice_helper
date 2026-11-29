@@ -190,3 +190,44 @@
 
 ## Phase 7: 首页概览 + 打包配置
 **状态**: 待开始
+
+---
+
+## Tauri 迁移续作（2026-11-30 起）
+
+### 环境
+
+- Rust 默认工具链改为 `stable-aarch64-apple-darwin`（原生 Apple Silicon）。旧的 `stable-x86_64-apple-darwin` 仍保留在 `~/.rustup/toolchains`，需要时用 `rustup default stable-x86_64-apple-darwin` 切回。
+- tauri 从 2.10.3 升级到 2.12.7；`@tauri-apps/cli`、`@tauri-apps/api` 对齐到 2.12.x。
+- `src-tauri/Cargo.lock` 纳入版本管理（`src-tauri/.gitignore` 去掉了 `*.lock`）。应用必须提交锁文件：`pdf-inspector` 是跟 `main` 分支的 git 依赖，没有锁文件时不同机器会解析到不同提交。
+- 命令行工具默认不读 macOS 系统代理。直连下载很慢时，给单条命令加上 `HTTPS_PROXY` / `HTTP_PROXY`（端口用 `scutil --proxy` 查），不要改 npm、cargo 的持久配置。
+
+### 加密：与 Electron 版互通
+
+`src-tauri/src/services/crypto.rs` 和 `machine_id.rs` 按 Electron 版的实现（`src/main/services/crypto.ts` + `node-machine-id`）重写，三个环节都要一致：
+
+| 环节 | 取值 |
+|------|------|
+| 机器 ID | 原始标识做 SHA-256（macOS 取 `IOPlatformUUID`，Windows 取注册表 `MachineGuid`） |
+| 密钥派生 | scrypt，Node 默认参数 `N=16384, r=8, p=1`，盐为 `invoice-helper-encryption-salt-v1` |
+| 密文格式 | `base64(iv[16] ‖ tag[16] ‖ ciphertext)`，AES-256-GCM |
+
+单元测试用 Node 生成的固定向量校验（`cargo test --lib crypto`）。实机双向验证的方法：
+
+```bash
+# 1. 把 Electron 版的真实实现打成可被 Node 直接加载的文件
+./node_modules/.bin/esbuild src/main/services/crypto.ts --bundle --platform=node --format=cjs --outfile=/tmp/electron-crypto.cjs
+
+# 2. 用它加密一段明文
+node -e "const {encrypt}=require('/tmp/electron-crypto.cjs');console.log(encrypt(process.argv[1]))" '测试明文' > /tmp/node.ct
+
+# 3. Rust 解开 Node 的密文，并打印一行 IH_RUST_CIPHERTEXT=<Rust 加密的密文>
+cd src-tauri
+IH_INTEROP_PLAINTEXT='测试明文' IH_INTEROP_IN="$(cat /tmp/node.ct)" cargo test --lib electron_interop -- --ignored --nocapture
+
+# 4. 用 Electron 实现解开第 3 步打印的 Rust 密文，应得到原明文
+node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt(process.argv[1]))" '<Rust 加密的密文>'
+```
+
+早期 Tauri 构建把邮箱密码明文写库；`crypto::decrypt_secret` 对这类值按明文读取，其余值必须解密成功。
+

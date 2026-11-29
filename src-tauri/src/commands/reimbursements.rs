@@ -499,7 +499,7 @@ pub async fn reimbursements_send_email(
     }).map_err(|e| AppError::Custom(format!("No email account configured: {}", e)))?;
 
     // 3. Decrypt the email account password
-    let password = crate::services::crypto::decrypt(&encrypted_password)
+    let password = crate::services::crypto::decrypt_secret(&encrypted_password)
         .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
 
     // 4. Load email template from settings, or use defaults (or custom overrides from options)

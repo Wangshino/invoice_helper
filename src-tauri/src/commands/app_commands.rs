@@ -1,3 +1,5 @@
+use tauri_plugin_opener::OpenerExt;
+
 use crate::errors::{AppError, AppResult};
 
 #[tauri::command]
@@ -6,20 +8,13 @@ pub fn app_get_version(app: tauri::AppHandle) -> AppResult<String> {
     Ok(version.to_string())
 }
 
+/// Hand a URL over to the system's default browser.
+///
+/// The opener plugin picks the right mechanism for each platform, so there is
+/// no need to spawn `open`, `cmd` or `xdg-open` by hand.
 #[tauri::command]
-pub async fn app_open_external(_app: tauri::AppHandle, url: String) -> AppResult<()> {
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(&url).spawn()
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(&url).spawn()
-    };
-
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) => Err(AppError::Custom(format!("Failed to open URL: {}", e))),
-    }
+pub fn app_open_external(app: tauri::AppHandle, url: String) -> AppResult<()> {
+    app.opener()
+        .open_url(url.clone(), None::<&str>)
+        .map_err(|e| AppError::Custom(format!("无法打开链接 \"{}\": {}", url, e)))
 }

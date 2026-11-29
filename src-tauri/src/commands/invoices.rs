@@ -493,11 +493,43 @@ pub fn invoices_get_categories() -> AppResult<Vec<String>> {
     })
 }
 
-/// Export invoices matching the given filters as a CSV string with camelCase
-/// headers.
+/// Ask where to save, then write the matching invoices as a CSV ledger.
+///
+/// Matches the Electron build: Chinese column headers, status and source in
+/// Chinese, and a UTF-8 byte order mark (without it Excel on Windows shows the
+/// Chinese text as mojibake). Returns a message naming the file.
 #[tauri::command]
-pub fn invoices_export_csv(filters: Option<InvoiceFilters>) -> AppResult<String> {
-    with_conn(|conn| {
+pub async fn invoices_export_csv(
+    app: tauri::AppHandle,
+    filters: Option<InvoiceFilters>,
+) -> AppResult<String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let default_name = format!("发票台账_{}.csv", chrono::Local::now().format("%Y%m%d"));
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("CSV", &["csv"])
+        .set_file_name(&default_name)
+        .set_title("保存发票台账")
+        .save_file(move |file_path| {
+            let _ = sender.send(file_path);
+        });
+    let save_path = receiver
+        .await
+        .map_err(|e| AppError::Custom(format!("对话框错误: {e}")))?;
+    // User cancelled the dialog.
+    let Some(save_path) = save_path else {
+        return Ok(String::new());
+    };
+    let dest = save_path
+        .into_path()
+        .map_err(|e| AppError::Custom(format!("无效的保存路径: {e}")))?;
+    if !dest.is_absolute() {
+        return Err(AppError::Custom("无效的保存路径".into()));
+    }
+
+    let (count, ledger) = with_conn(|conn| {
         let filters = filters.unwrap_or(InvoiceFilters {
             status: None,
             date_from: None,
@@ -604,53 +636,56 @@ pub fn invoices_export_csv(filters: Option<InvoiceFilters>) -> AppResult<String>
             .query_map(refs.as_slice(), invoice_from_row)?
             .collect::<Result<Vec<Invoice>, _>>()?;
 
-        // Build CSV.
-        let mut wtr = csv::WriterBuilder::new().from_writer(vec![]);
-        // camelCase header row.
-        wtr.write_record([
-            "id", "invoiceNumber", "invoiceCode", "invoiceDate", "invoiceType",
-            "sellerName", "sellerTaxId", "buyerName", "buyerTaxId",
-            "amount", "taxAmount", "totalAmount", "invoiceContent",
-            "filePath", "fileType", "fileName", "source",
-            "emailAccountId", "emailSubject", "status",
-            "reimbursementId", "createdAt", "category",
-        ])?;
+        Ok((invoices.len(), build_ledger_csv(&invoices)))
+    })?;
 
-        for inv in &invoices {
-            wtr.write_record([
-                inv.id.to_string(),
-                inv.invoice_number.clone().unwrap_or_default(),
-                inv.invoice_code.clone().unwrap_or_default(),
-                inv.invoice_date.clone().unwrap_or_default(),
-                inv.invoice_type.clone().unwrap_or_default(),
-                inv.seller_name.clone().unwrap_or_default(),
-                inv.seller_tax_id.clone().unwrap_or_default(),
-                inv.buyer_name.clone().unwrap_or_default(),
-                inv.buyer_tax_id.clone().unwrap_or_default(),
-                inv.amount.map(|a| a.to_string()).unwrap_or_default(),
-                inv.tax_amount.map(|a| a.to_string()).unwrap_or_default(),
-                inv.total_amount.map(|a| a.to_string()).unwrap_or_default(),
-                inv.invoice_content.clone().unwrap_or_default(),
-                inv.file_path.clone(),
-                inv.file_type.clone(),
-                inv.file_name.clone().unwrap_or_default(),
-                inv.source.clone(),
-                inv.email_account_id.map(|a| a.to_string()).unwrap_or_default(),
-                inv.email_subject.clone().unwrap_or_default(),
-                inv.status.clone(),
-                inv.reimbursement_id.map(|a| a.to_string()).unwrap_or_default(),
-                inv.created_at.clone(),
-                inv.category.clone().unwrap_or_default(),
-            ])?;
-        }
+    let mut content = String::from('\u{feff}');
+    content.push_str(&ledger);
+    std::fs::write(&dest, content)?;
 
-        let csv_bytes = wtr
-            .into_inner()
-            .map_err(|e| AppError::Custom(format!("CSV write error: {}", e)))?;
-        let csv_string = String::from_utf8(csv_bytes)
-            .map_err(|e| AppError::Custom(format!("Failed to convert CSV to string: {}", e)))?;
-        Ok(csv_string)
-    })
+    Ok(format!("已导出 {count} 条到 {}", dest.display()))
+}
+
+/// Column headers of the ledger, in the order the Electron build uses.
+const LEDGER_HEADERS: &str = "发票号码,发票代码,开票日期,发票类型,发票内容,销方名称,销方税号,购方名称,购方税号,金额,税额,价税合计,分类,状态,来源,文件名";
+
+/// Render invoices as the CSV ledger, without the byte order mark.
+pub(crate) fn build_ledger_csv(invoices: &[Invoice]) -> String {
+    fn cell(value: impl AsRef<str>) -> String {
+        format!("\"{}\"", value.as_ref().replace('"', "\"\""))
+    }
+    fn amount(value: Option<f64>) -> String {
+        value.map(|v| v.to_string()).unwrap_or_default()
+    }
+
+    let mut lines = vec![LEDGER_HEADERS.to_string()];
+    for inv in invoices {
+        let status = if inv.status == "reimbursed" { "已报销" } else { "未报销" };
+        let source = if inv.source == "email" { "邮件" } else { "手动" };
+        let cells: Vec<String> = [
+            inv.invoice_number.clone().unwrap_or_default(),
+            inv.invoice_code.clone().unwrap_or_default(),
+            inv.invoice_date.clone().unwrap_or_default(),
+            inv.invoice_type.clone().unwrap_or_default(),
+            inv.invoice_content.clone().unwrap_or_default(),
+            inv.seller_name.clone().unwrap_or_default(),
+            inv.seller_tax_id.clone().unwrap_or_default(),
+            inv.buyer_name.clone().unwrap_or_default(),
+            inv.buyer_tax_id.clone().unwrap_or_default(),
+            amount(inv.amount),
+            amount(inv.tax_amount),
+            amount(inv.total_amount),
+            inv.category.clone().unwrap_or_default(),
+            status.to_string(),
+            source.to_string(),
+            inv.file_name.clone().unwrap_or_default(),
+        ]
+        .into_iter()
+        .map(cell)
+        .collect();
+        lines.push(cells.join(","));
+    }
+    lines.join("\n")
 }
 
 /// Rename invoice files on disk to a canonical format:
@@ -749,25 +784,24 @@ pub fn invoices_batch_rename(ids: Option<Vec<i64>>) -> AppResult<()> {
     })
 }
 
-/// Open a file (invoice PDF, OFD, etc.) using the system's default application.
+/// Open the invoice's file with whatever application the system uses for its type.
 #[tauri::command]
-pub fn invoices_open_file(_app: tauri::AppHandle, id: i64) -> AppResult<()> {
-    let path = crate::services::db::with_conn(|conn| {
-        conn.query_row("SELECT file_path FROM invoices WHERE id = ?1", rusqlite::params![id], |row| row.get::<_, String>(0))
-            .map_err(AppError::Db)
+pub fn invoices_open_file(app: tauri::AppHandle, id: i64) -> AppResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+
+    let path = with_conn(|conn| {
+        conn.query_row(
+            "SELECT file_path FROM invoices WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound(format!("Invoice with id {id} not found")))
     })?;
 
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(&path).spawn()
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path])
-            .spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(&path).spawn()
-    };
-    result.map_err(|e| AppError::Custom(format!("Failed to open file: {}", e)))?;
-    Ok(())
+    app.opener()
+        .open_path(path.clone(), None::<&str>)
+        .map_err(|e| AppError::Custom(format!("无法打开文件 \"{}\": {}", path, e)))
 }
 
 /// Read the contents of a file from disk and return it as a base64-encoded string.
@@ -1167,4 +1201,45 @@ pub async fn invoices_export_files(app: tauri::AppHandle, ids: Vec<i64>) -> AppR
     }
 
     Ok(format!("成功导出 {} 个文件到 {}", copied, dest_path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invoice(json: serde_json::Value) -> Invoice {
+        serde_json::from_value(json).expect("valid Invoice")
+    }
+
+    #[test]
+    fn ledger_follows_the_electron_format() {
+        let rows = vec![
+            invoice(serde_json::json!({
+                "id": 1, "invoiceNumber": "26031800001", "totalAmount": 1841.0,
+                "sellerName": "说\"明\"公司", "status": "reimbursed", "source": "email",
+                "filePath": "/x/a.pdf", "fileType": "pdf", "createdAt": "2026-03-18"
+            })),
+            invoice(serde_json::json!({
+                "id": 2, "amount": 12.5, "category": "餐饮",
+                "status": "unreimbursed", "source": "manual",
+                "filePath": "/x/b.pdf", "fileType": "pdf", "createdAt": "2026-03-19"
+            })),
+        ];
+
+        let csv = build_ledger_csv(&rows);
+        let lines: Vec<&str> = csv.lines().collect();
+
+        assert_eq!(lines.len(), 3, "one header and one line per invoice");
+        assert_eq!(lines[0], LEDGER_HEADERS);
+        assert!(!csv.starts_with('\u{feff}'), "the byte order mark is added when writing the file");
+        assert!(!csv.ends_with('\n'));
+
+        // Every value is quoted; embedded quotes are doubled; status and source are Chinese.
+        assert!(lines[1].contains("\"说\"\"明\"\"公司\""));
+        assert!(lines[1].contains(",\"\",\"\",\"1841\","), "missing amounts stay empty, numbers are plain");
+        assert!(lines[1].ends_with("\"已报销\",\"邮件\",\"\""));
+        assert!(lines[2].contains("\"12.5\",\"\",\"\",\"餐饮\",\"未报销\",\"手动\""));
+        assert_eq!(lines[1].split(",").count(), 16);
+        assert_eq!(lines[2].split(",").count(), 16);
+    }
 }

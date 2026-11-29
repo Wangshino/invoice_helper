@@ -10,8 +10,6 @@ pub enum AppError {
     NotFound(String),
     #[error("Request error: {0}")]
     Request(#[from] reqwest::Error),
-    #[error("CSV error: {0}")]
-    Csv(#[from] csv::Error),
     #[error("ZIP error: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("{0}")]

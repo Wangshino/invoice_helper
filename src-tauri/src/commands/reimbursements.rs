@@ -697,6 +697,6 @@ pub fn reimbursements_preview_email(
 
     Ok(serde_json::json!({
         "subject": rendered_subject,
-        "body": rendered_body,
+        "html": rendered_body,
     }))
 }

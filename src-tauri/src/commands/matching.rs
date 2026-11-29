@@ -1,230 +1,267 @@
-use crate::errors::AppResult;
+//! Finding the invoices that add up to a reimbursement amount.
+//!
+//! A 0/1 knapsack over integer cents: every reachable sum up to the target plus
+//! a tolerance is computed, and the sums closest to the target are returned.
+
+use crate::errors::{AppError, AppResult};
 use crate::models::*;
 use crate::services::db;
+use rusqlite::Connection;
 
+/// Combinations further than ¥100 from the target are not offered.
+const TOLERANCE_CENTS: i64 = 100_00;
+
+/// Largest target the search accepts: ¥1,000,000. The table grows with the
+/// target, so it has to be bounded.
+const MAX_TARGET_CENTS: i64 = 1_000_000_00;
+
+/// How many invoices take part in the search at most.
+const MAX_CANDIDATES: usize = 60;
+
+/// Round an amount to integer cents.
+pub(crate) fn to_cents(amount: f64) -> i64 {
+    (amount * 100.0).round() as i64
+}
+
+/// Find the combinations of currently unreimbursed invoices that come closest to
+/// `target_amount`. Returns up to three, exact match first.
 #[tauri::command]
-pub fn matching_find_best_combinations(
-    target_amount: f64,
-) -> AppResult<Vec<MatchingResult>> {
-    db::with_conn(|conn| {
-        // Fetch all unreimbursed invoices (matching Electron behavior)
-        let mut stmt = conn.prepare(
-            "SELECT id, invoice_number, invoice_code, invoice_date, invoice_type,
-                    seller_name, seller_tax_id, buyer_name, buyer_tax_id,
-                    amount, tax_amount, total_amount, invoice_content,
-                    file_path, file_type, file_name, source,
-                    email_account_id, email_subject, status, reimbursement_id,
-                    created_at, category
-             FROM invoices
-             WHERE status = 'unreimbursed'
-             ORDER BY total_amount DESC",
-        )?;
+pub async fn matching_find_best_combinations(target_amount: f64) -> AppResult<Vec<MatchingResult>> {
+    if !target_amount.is_finite() || target_amount <= 0.0 {
+        return Ok(vec![]);
+    }
+    let target_cents = to_cents(target_amount);
+    if target_cents > MAX_TARGET_CENTS {
+        return Err(AppError::Custom("目标金额过大，无法进行匹配".into()));
+    }
 
-        let invoices: Vec<Invoice> = stmt
-            .query_map([], |row| {
-                Ok(Invoice {
-                    id: row.get(0)?,
-                    invoice_number: row.get(1)?,
-                    invoice_code: row.get(2)?,
-                    invoice_date: row.get(3)?,
-                    invoice_type: row.get(4)?,
-                    seller_name: row.get(5)?,
-                    seller_tax_id: row.get(6)?,
-                    buyer_name: row.get(7)?,
-                    buyer_tax_id: row.get(8)?,
-                    amount: row.get(9)?,
-                    tax_amount: row.get(10)?,
-                    total_amount: row.get(11)?,
-                    invoice_content: row.get(12)?,
-                    file_path: row.get(13)?,
-                    file_type: row.get(14)?,
-                    file_name: row.get(15)?,
-                    source: row.get(16)?,
-                    email_account_id: row.get(17)?,
-                    email_subject: row.get(18)?,
-                    status: row.get(19)?,
-                    reimbursement_id: row.get(20)?,
-                    created_at: row.get(21)?,
-                    category: row.get(22)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+    // Read under the database lock, compute outside of it and off the main thread.
+    let invoices = db::with_conn(load_unreimbursed)?;
+    let results = tauri::async_runtime::spawn_blocking(move || find_best_combinations(&invoices, target_cents))
+        .await
+        .map_err(|e| AppError::Custom(format!("匹配计算失败: {}", e)))?;
+    Ok(results)
+}
 
-        if invoices.is_empty() {
-            return Ok(vec![]);
+/// Unreimbursed invoices, largest amount first.
+fn load_unreimbursed(conn: &Connection) -> AppResult<Vec<Invoice>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM invoices WHERE status = 'unreimbursed' ORDER BY total_amount DESC",
+        crate::commands::invoices::SELECT_COLUMNS
+    ))?;
+    let invoices = stmt
+        .query_map([], crate::commands::invoices::invoice_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(invoices)
+}
+
+/// `choice[sum]` is the candidate that first reached `sum` (index + 1), `0` when
+/// `sum` is unreachable; the empty sum carries the sentinel `u32::MAX`.
+fn solve(candidates: &[(usize, i64)], bound: i64) -> Vec<u32> {
+    let size = (bound + 1) as usize;
+    let mut choice = vec![0u32; size];
+    choice[0] = u32::MAX;
+
+    for (index, (_, cents)) in candidates.iter().enumerate() {
+        let cents = *cents as usize;
+        // Descending, so every invoice is used at most once.
+        for sum in (0..size - cents).rev() {
+            if choice[sum] != 0 && choice[sum + cents] == 0 {
+                choice[sum + cents] = index as u32 + 1;
+            }
         }
+    }
+    choice
+}
 
-        // Convert to cents to avoid floating point precision issues
-        let amounts_cents: Vec<i64> = invoices
-            .iter()
-            .map(|inv| (inv.total_amount.unwrap_or(0.0) * 100.0).round() as i64)
+/// Follow the recorded choices back to the empty sum to recover a combination.
+fn combination(mut sum: usize, candidates: &[(usize, i64)], choice: &[u32]) -> Vec<usize> {
+    let mut picked = Vec::new();
+    while sum != 0 {
+        let (invoice, cents) = candidates[(choice[sum] - 1) as usize];
+        picked.push(invoice);
+        sum -= cents as usize;
+    }
+    picked
+}
+
+/// The pure matching step, separated from the command for testing.
+///
+/// Invoices already reimbursed must be filtered out by the caller. The `difference`
+/// of a result is signed: positive means the combination falls short of the target.
+pub(crate) fn find_best_combinations(invoices: &[Invoice], target_cents: i64) -> Vec<MatchingResult> {
+    let bound = target_cents + TOLERANCE_CENTS;
+
+    // Only invoices that fit into a combination within the bound can take part.
+    let mut candidates: Vec<(usize, i64)> = invoices
+        .iter()
+        .enumerate()
+        .filter_map(|(index, invoice)| {
+            let cents = to_cents(invoice.total_amount?);
+            (cents > 0 && cents <= bound).then_some((index, cents))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // Too many to combine: keep a spread from the smallest to the largest amount
+    // instead of one end of the range, so both coarse and fine sums stay reachable.
+    candidates.sort_by_key(|&(_, cents)| cents);
+    if candidates.len() > MAX_CANDIDATES {
+        let step = candidates.len() as f64 / MAX_CANDIDATES as f64;
+        candidates = (0..MAX_CANDIDATES)
+            .map(|k| candidates[((k as f64) * step) as usize])
             .collect();
+    }
 
-        let n = amounts_cents.len();
-        let target_cents = (target_amount * 100.0).round() as i64;
+    let choice = solve(&candidates, bound);
 
-        let max_possible: i64 = amounts_cents.iter().sum();
-        let dp_size = (max_possible + 1) as usize;
+    let low = (target_cents - TOLERANCE_CENTS).max(1) as usize;
+    let high = bound as usize;
+    let mut sums: Vec<(usize, usize)> = (low..=high)
+        .filter(|&sum| choice[sum] != 0)
+        .map(|sum| (sum, combination(sum, &candidates, &choice).len()))
+        .collect();
 
-        // 1D DP: dp[s] = true if sum s is achievable with some subset
-        let mut dp = vec![false; dp_size];
-        dp[0] = true;
+    // Closest to the target first; fewer invoices when equally close.
+    sums.sort_by(|a, b| {
+        let distance = (a.0 as i64 - target_cents).abs();
+        (distance, a.1).cmp(&((b.0 as i64 - target_cents).abs(), b.1))
+    });
 
-        // Track which items were used to reach each sum
-        // parent[sum] = (prev_sum, item_index)
-        let mut parent: Vec<Option<(usize, usize)>> = vec![None; dp_size];
-
-        for item_idx in 0..n {
-            let amt = amounts_cents[item_idx] as usize;
-            // Traverse backwards to avoid reusing items
-            for s in (0..dp_size.saturating_sub(amt)).rev() {
-                if dp[s] && !dp[s + amt] {
-                    dp[s + amt] = true;
-                    parent[s + amt] = Some((s, item_idx));
-                }
-            }
-        }
-
-        /// Reconstruct which invoices were selected for a given sum using the parent array.
-        fn reconstruct(
-            target_sum: usize,
-            parent: &[Option<(usize, usize)>],
-            invoices: &[Invoice],
-        ) -> Vec<Invoice> {
-            let mut selected_indices = Vec::new();
-            let mut current = target_sum;
-
-            while let Some((prev_sum, item_idx)) = parent[current] {
-                if !selected_indices.contains(&item_idx) {
-                    selected_indices.push(item_idx);
-                }
-                current = prev_sum;
-                if current == 0 {
-                    break;
-                }
-            }
-
-            selected_indices
-                .into_iter()
-                .map(|i| invoices[i].clone())
-                .collect()
-        }
-
-        /// Build a MatchingResult from a sum and its selected invoices.
-        fn build_result(
-            sum_cents: usize,
-            target_amount: f64,
-            parent: &[Option<(usize, usize)>],
-            invoices: &[Invoice],
-        ) -> MatchingResult {
-            let total = sum_cents as f64 / 100.0;
-            let selected = reconstruct(sum_cents, parent, invoices);
-            let count = selected.len() as i64;
+    sums.into_iter()
+        .take(3)
+        .map(|(sum, count)| {
+            let total_cents = sum as i64;
+            let total = total_cents as f64 / 100.0;
+            let picked = combination(sum, &candidates, &choice);
             MatchingResult {
                 total_amount: total,
-                invoices: selected,
-                invoice_count: count,
-                difference: (target_amount - total).abs(),
-                is_exact: (target_amount - total).abs() < 0.005,
+                invoices: picked.into_iter().map(|index| invoices[index].clone()).collect(),
+                invoice_count: count as i64,
+                difference: (target_cents - total_cents) as f64 / 100.0,
+                is_exact: total_cents == target_cents,
             }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invoice(id: i64, total: f64) -> Invoice {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "totalAmount": total, "filePath": "/x", "fileType": "pdf",
+            "source": "manual", "status": "unreimbursed", "createdAt": "2026-01-01"
+        }))
+        .unwrap()
+    }
+
+    fn amounts(results: &[MatchingResult]) -> Vec<i64> {
+        results.iter().map(|r| to_cents(r.total_amount)).collect()
+    }
+
+    #[test]
+    fn an_exact_match_comes_first_with_a_signed_difference() {
+        let invoices = vec![invoice(1, 300.0), invoice(2, 200.0), invoice(3, 250.0), invoice(4, 450.0)];
+        let results = find_best_combinations(&invoices, to_cents(500.0));
+
+        assert_eq!(amounts(&results)[0], 500_00);
+        assert!(results[0].is_exact);
+        assert_eq!(results[0].difference, 0.0);
+        // The 300 + 200 combination; compare as a set, the order is an implementation detail.
+        let mut ids: Vec<i64> = results[0].invoices.iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(results[0].invoice_count, 2);
+
+        // Every result lies within the tolerance and is sorted by distance.
+        for result in &results {
+            assert!(result.difference.abs() <= 100.0);
         }
+        assert!(results.windows(2).all(|pair| pair[0].difference.abs() <= pair[1].difference.abs()));
+    }
 
-        let mut results: Vec<MatchingResult> = Vec::new();
+    #[test]
+    fn a_short_combination_reports_a_positive_difference() {
+        // 320 + 60 = 380 is the closest reachable sum; 320 alone is further away
+        // and nothing reaches or passes the target.
+        let results = find_best_combinations(&[invoice(1, 320.0), invoice(2, 60.0)], to_cents(400.0));
+        assert_eq!(amounts(&results), vec![380_00, 320_00]);
+        assert!(!results[0].is_exact);
+        assert_eq!(results[0].difference, 20.0);
+        assert_eq!(results[0].invoice_count, 2);
+    }
 
-        let target_usize = if target_cents >= 0 && (target_cents as usize) < dp_size {
-            target_cents as usize
-        } else if dp_size > 0 {
-            dp_size - 1 // Clamp to max achievable
-        } else {
-            return Ok(vec![]);
-        };
-
-        // 1) Exact match
-        if dp[target_usize] && target_cents >= 0 {
-            results.push(build_result(target_usize, target_amount, &parent, &invoices));
+    #[test]
+    fn every_invoice_is_used_at_most_once() {
+        let invoices: Vec<Invoice> = (1..=40).map(|i| invoice(i, (i * 37 % 400) as f64 + 1.0)).collect();
+        let results = find_best_combinations(&invoices, to_cents(1234.0));
+        assert!(!results.is_empty());
+        for result in &results {
+            let mut ids: Vec<i64> = result.invoices.iter().map(|i| i.id).collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), result.invoices.len(), "an invoice appears twice");
+            let sum: i64 = result.invoices.iter().map(|i| to_cents(i.total_amount.unwrap())).sum();
+            assert_eq!(sum, to_cents(result.total_amount), "the total does not match the invoices");
         }
+    }
 
-        // 2) Closest below target
-        let mut below = None;
-        if target_usize > 0 {
-            for s in (0..target_usize).rev() {
-                if dp[s] {
-                    below = Some(s);
-                    break;
-                }
-            }
+    #[test]
+    fn nothing_within_the_tolerance_means_no_result() {
+        let invoices = vec![invoice(1, 50.0), invoice(2, 60.0)];
+        assert!(find_best_combinations(&invoices, to_cents(1000.0)).is_empty());
+    }
+
+    #[test]
+    fn unusable_invoices_are_ignored() {
+        let invoices = vec![
+            invoice(1, 100.0),
+            invoice(2, 0.0),
+            invoice(3, -20.0),
+            invoice(4, 100_000.0), // larger than target plus tolerance
+        ];
+        let results = find_best_combinations(&invoices, to_cents(100.0));
+        assert_eq!(amounts(&results), vec![100_00]);
+        assert_eq!(results[0].invoices.len(), 1);
+    }
+
+    #[test]
+    fn a_large_list_is_trimmed_but_still_finds_good_matches() {
+        // 300 invoices from ¥1 to ¥300 plus a few large ones.
+        let mut invoices: Vec<Invoice> = (1..=300).map(|i| invoice(i, i as f64)).collect();
+        invoices.extend((301..=310).map(|i| invoice(i, 1000.0 * i as f64)));
+        let results = find_best_combinations(&invoices, to_cents(500.0));
+        assert!(!results.is_empty());
+        assert!(results[0].difference.abs() <= 1.0, "best distance was {}", results[0].difference);
+    }
+
+    #[test]
+    fn cents_are_rounded() {
+        assert_eq!(to_cents(19.99), 19_99);
+        assert_eq!(to_cents(0.1 + 0.2), 30);
+    }
+
+    #[test]
+    fn only_unreimbursed_invoices_are_loaded() {
+        let dir = std::env::temp_dir().join(format!("ih-matching-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = db::initialize_file(&dir.join("test.db")).unwrap();
+        for (id, number, status) in [(1, "A", "unreimbursed"), (2, "B", "reimbursed"), (3, "C", "unreimbursed")] {
+            conn.execute(
+                "INSERT INTO invoices (id, invoice_number, total_amount, file_path, file_type, source, status)
+                 VALUES (?1, ?2, 10.0, '/x', 'pdf', 'manual', ?3)",
+                rusqlite::params![id, number, status],
+            )
+            .unwrap();
         }
-
-        // 3) Closest above target
-        let mut above = None;
-        let search_start = if dp[target_usize] && target_cents >= 0 {
-            target_usize + 1
-        } else {
-            target_usize
-        };
-        for s in search_start..dp_size {
-            if dp[s] {
-                above = Some(s);
-                break;
-            }
-        }
-
-        if let Some(sum) = below {
-            if !results.iter().any(|r| (r.total_amount * 100.0).round() as usize == sum) {
-                results.push(build_result(sum, target_amount, &parent, &invoices));
-            }
-        }
-
-        if let Some(sum) = above {
-            if !results.iter().any(|r| (r.total_amount * 100.0).round() as usize == sum) {
-                results.push(build_result(sum, target_amount, &parent, &invoices));
-            }
-        }
-
-        // 4) If we already have an exact match, try to find 2 more alternatives
-        if results.len() >= 1 && results[0].is_exact {
-            // Find 2nd closest below (if below was already added, find next)
-            if let Some(first_below) = below {
-                if first_below > 0 {
-                    for s in (0..first_below).rev() {
-                        if dp[s] {
-                            let candidate = build_result(s, target_amount, &parent, &invoices);
-                            if !results.iter().any(|r| r.total_amount == candidate.total_amount) {
-                                results.push(candidate);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            // Find 2nd closest above
-            if let Some(first_above) = above {
-                if first_above + 1 < dp_size {
-                    for s in (first_above + 1)..dp_size {
-                        if dp[s] {
-                            let candidate = build_result(s, target_amount, &parent, &invoices);
-                            if !results.iter().any(|r| r.total_amount == candidate.total_amount) {
-                                results.push(candidate);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Keep only top 3
-        results.truncate(3);
-
-        // Sort: exact first, then by ascending difference
-        results.sort_by(|a, b| {
-            match (a.is_exact, b.is_exact) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => a.difference.partial_cmp(&b.difference).unwrap_or(std::cmp::Ordering::Equal),
-            }
-        });
-
-        Ok(results)
-    })
+        let loaded = load_unreimbursed(&conn).unwrap();
+        let numbers: Vec<&str> = loaded.iter().map(|i| i.invoice_number.as_deref().unwrap()).collect();
+        assert_eq!(numbers, vec!["A", "C"]);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

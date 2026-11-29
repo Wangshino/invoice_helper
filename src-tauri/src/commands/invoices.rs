@@ -1,6 +1,7 @@
 use crate::errors::{AppError, AppResult};
 use crate::models::*;
 use crate::services::db::with_conn;
+use crate::services::invoice_query;
 use rusqlite::OptionalExtension;
 
 // ========== Helpers ==========
@@ -54,6 +55,8 @@ pub(crate) const SELECT_COLUMNS: &str = r#"
 // ========== Commands ==========
 
 /// Retrieve a paginated, optionally filtered list of invoices.
+///
+/// See `services::invoice_query` for how filters and the search keyword apply.
 #[tauri::command]
 pub fn invoices_get_all(
     filters: Option<InvoiceFilters>,
@@ -64,138 +67,9 @@ pub fn invoices_get_all(
         let page_size = pagination.as_ref().map(|p| p.page_size).unwrap_or(20);
         let offset = (page - 1) * page_size;
 
-        let filters = filters.unwrap_or(InvoiceFilters {
-            status: None,
-            date_from: None,
-            date_to: None,
-            source: None,
-            keyword: None,
-            category: None,
-            amount_from: None,
-            amount_to: None,
-            buyer_name: None,
-        });
-
-        let use_fts = filters.keyword.is_some() && !filters.keyword.as_ref().unwrap().is_empty();
-
-        // Build the dynamic WHERE clause for regular (non-FTS) filters.
-        let mut conditions: Vec<String> = Vec::new();
-        let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-        if let Some(ref status) = filters.status {
-            if !status.is_empty() {
-                conditions.push("i.status = ?".to_string());
-                params_vec.push(Box::new(status.clone()));
-            }
-        }
-        if let Some(ref date_from) = filters.date_from {
-            if !date_from.is_empty() {
-                conditions.push("i.invoice_date >= ?".to_string());
-                params_vec.push(Box::new(date_from.clone()));
-            }
-        }
-        if let Some(ref date_to) = filters.date_to {
-            if !date_to.is_empty() {
-                conditions.push("i.invoice_date <= ?".to_string());
-                params_vec.push(Box::new(date_to.clone()));
-            }
-        }
-        if let Some(ref source) = filters.source {
-            if !source.is_empty() {
-                conditions.push("i.source = ?".to_string());
-                params_vec.push(Box::new(source.clone()));
-            }
-        }
-        if let Some(ref category) = filters.category {
-            if !category.is_empty() {
-                conditions.push("i.category = ?".to_string());
-                params_vec.push(Box::new(category.clone()));
-            }
-        }
-        if let Some(amount_from) = filters.amount_from {
-            conditions.push("i.amount >= ?".to_string());
-            params_vec.push(Box::new(amount_from));
-        }
-        if let Some(amount_to) = filters.amount_to {
-            conditions.push("i.amount <= ?".to_string());
-            params_vec.push(Box::new(amount_to));
-        }
-        if let Some(ref buyer_name) = filters.buyer_name {
-            if !buyer_name.is_empty() {
-                conditions.push("i.buyer_name LIKE ?".to_string());
-                params_vec.push(Box::new(format!("%{}%", buyer_name)));
-            }
-        }
-
-        // Build FTS or non-FTS query.
-        let (count_sql, data_sql, fts_params): (String, String, Vec<Box<dyn rusqlite::types::ToSql>>) =
-            if use_fts {
-                let keyword = filters.keyword.as_ref().unwrap();
-                // Sanitise the keyword: wrap each token in double-quotes so FTS5 treats them as
-                // literal strings instead of operators.
-                let safe_keyword = keyword
-                    .split_whitespace()
-                    .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-
-                let where_clause = if conditions.is_empty() {
-                    String::new()
-                } else {
-                    let mut w = conditions.join(" AND ");
-                    for _ in &conditions {
-                        w = w.replacen('?', "?", 1);
-                    }
-                    format!(" AND {}", w)
-                };
-
-                let count = format!(
-                    "SELECT COUNT(*) FROM invoices i JOIN invoices_fts fts ON i.id = fts.rowid WHERE fts MATCH ?{}",
-                    where_clause
-                );
-                let data = format!(
-                    "SELECT {} FROM invoices i JOIN invoices_fts fts ON i.id = fts.rowid WHERE fts MATCH ?{} ORDER BY i.created_at DESC LIMIT ? OFFSET ?",
-                    SELECT_COLUMNS, where_clause
-                );
-
-                // Merge: fts keyword param first, then the regular filter params.
-                let mut merged: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-                merged.push(Box::new(safe_keyword.clone()));
-                merged.extend(params_vec);
-                (count, data, merged)
-            } else {
-                let where_clause = if conditions.is_empty() {
-                    String::new()
-                } else {
-                    format!("WHERE {}", conditions.join(" AND "))
-                };
-
-                let count = format!(
-                    "SELECT COUNT(*) FROM invoices i {}",
-                    where_clause
-                );
-                let data = format!(
-                    "SELECT {} FROM invoices i {} ORDER BY i.created_at DESC LIMIT ? OFFSET ?",
-                    SELECT_COLUMNS, where_clause
-                );
-
-                (count, data, params_vec)
-            };
-
-        // Count query.
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> = fts_params.iter().map(|p| p.as_ref()).collect();
-        let total: i64 = conn.query_row(&count_sql, param_refs.as_slice(), |row| row.get(0))?;
-
-        // Data query -- append LIMIT and OFFSET params.
-        let mut data_params: Vec<Box<dyn rusqlite::types::ToSql>> = fts_params;
-        data_params.push(Box::new(page_size));
-        data_params.push(Box::new(offset));
-        let data_refs: Vec<&dyn rusqlite::types::ToSql> = data_params.iter().map(|p| p.as_ref()).collect();
-
-        let mut stmt = conn.prepare(&data_sql)?;
-        let invoices = stmt
-            .query_map(data_refs.as_slice(), invoice_from_row)?
-            .collect::<Result<Vec<Invoice>, _>>()?;
+        let query = invoice_query::build_query(&filters.unwrap_or_default());
+        let total = invoice_query::count_invoices(conn, &query)?;
+        let invoices = invoice_query::load_invoices(conn, &query, Some((page_size, offset)))?;
 
         Ok(PaginatedResult {
             items: invoices,
@@ -348,11 +222,34 @@ pub fn invoices_update(id: i64, params: UpdateInvoiceParams) -> AppResult<()> {
             return Err(AppError::NotFound(format!("Invoice with id {} not found", id)));
         }
 
-        let detail = serde_json::json!({ "changedFields": set_parts }).to_string();
+        // The log names the changed fields the way the UI knows them (camelCase),
+        // not the SQL fragments they were built from.
+        let changed_fields: Vec<String> = set_parts
+            .iter()
+            .map(|part| camel_case(part.split(" = ").next().unwrap_or_default()))
+            .collect();
+        let detail = serde_json::json!({ "changedFields": changed_fields }).to_string();
         crate::services::db::log_operation(conn, "invoice_edit", Some("invoice"), Some(id), Some(&detail));
 
         Ok(())
     })
+}
+
+/// `invoice_number` → `invoiceNumber`
+fn camel_case(snake: &str) -> String {
+    let mut out = String::with_capacity(snake.len());
+    let mut upper_next = false;
+    for c in snake.chars() {
+        if c == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.extend(c.to_uppercase());
+            upper_next = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Delete an invoice by id. If the invoice has an associated file on disk the
@@ -529,115 +426,12 @@ pub async fn invoices_export_csv(
         return Err(AppError::Custom("无效的保存路径".into()));
     }
 
-    let (count, ledger) = with_conn(|conn| {
-        let filters = filters.unwrap_or(InvoiceFilters {
-            status: None,
-            date_from: None,
-            date_to: None,
-            source: None,
-            keyword: None,
-            category: None,
-            amount_from: None,
-            amount_to: None,
-            buyer_name: None,
-        });
-
-        let use_fts = filters.keyword.is_some() && !filters.keyword.as_ref().unwrap().is_empty();
-
-        // Build WHERE conditions.
-        let mut conditions: Vec<String> = Vec::new();
-        let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-        if let Some(ref status) = filters.status {
-            if !status.is_empty() {
-                conditions.push("i.status = ?".to_string());
-                params_vec.push(Box::new(status.clone()));
-            }
-        }
-        if let Some(ref date_from) = filters.date_from {
-            if !date_from.is_empty() {
-                conditions.push("i.invoice_date >= ?".to_string());
-                params_vec.push(Box::new(date_from.clone()));
-            }
-        }
-        if let Some(ref date_to) = filters.date_to {
-            if !date_to.is_empty() {
-                conditions.push("i.invoice_date <= ?".to_string());
-                params_vec.push(Box::new(date_to.clone()));
-            }
-        }
-        if let Some(ref source) = filters.source {
-            if !source.is_empty() {
-                conditions.push("i.source = ?".to_string());
-                params_vec.push(Box::new(source.clone()));
-            }
-        }
-        if let Some(ref category) = filters.category {
-            if !category.is_empty() {
-                conditions.push("i.category = ?".to_string());
-                params_vec.push(Box::new(category.clone()));
-            }
-        }
-        if let Some(amount_from) = filters.amount_from {
-            conditions.push("i.amount >= ?".to_string());
-            params_vec.push(Box::new(amount_from));
-        }
-        if let Some(amount_to) = filters.amount_to {
-            conditions.push("i.amount <= ?".to_string());
-            params_vec.push(Box::new(amount_to));
-        }
-        if let Some(ref buyer_name) = filters.buyer_name {
-            if !buyer_name.is_empty() {
-                conditions.push("i.buyer_name LIKE ?".to_string());
-                params_vec.push(Box::new(format!("%{}%", buyer_name)));
-            }
-        }
-
-        let (sql, sql_params): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = if use_fts {
-            let keyword = filters.keyword.as_ref().unwrap();
-            let safe_keyword = keyword
-                .split_whitespace()
-                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            let where_clause = if conditions.is_empty() {
-                String::new()
-            } else {
-                format!(" AND {}", conditions.join(" AND "))
-            };
-
-            let query = format!(
-                "SELECT {} FROM invoices i JOIN invoices_fts fts ON i.id = fts.rowid WHERE fts MATCH ?{} ORDER BY i.created_at DESC",
-                SELECT_COLUMNS, where_clause
-            );
-
-            let mut merged: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-            merged.push(Box::new(safe_keyword));
-            merged.extend(params_vec);
-            (query, merged)
-        } else {
-            let where_clause = if conditions.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", conditions.join(" AND "))
-            };
-
-            let query = format!(
-                "SELECT {} FROM invoices i {} ORDER BY i.created_at DESC",
-                SELECT_COLUMNS, where_clause
-            );
-            (query, params_vec)
-        };
-
-        let refs: Vec<&dyn rusqlite::types::ToSql> = sql_params.iter().map(|p| p.as_ref()).collect();
-        let mut stmt = conn.prepare(&sql)?;
-        let invoices: Vec<Invoice> = stmt
-            .query_map(refs.as_slice(), invoice_from_row)?
-            .collect::<Result<Vec<Invoice>, _>>()?;
-
-        Ok((invoices.len(), build_ledger_csv(&invoices)))
+    let invoices = with_conn(|conn| {
+        let query = invoice_query::build_query(&filters.unwrap_or_default());
+        invoice_query::load_invoices(conn, &query, None)
     })?;
+    let count = invoices.len();
+    let ledger = build_ledger_csv(&invoices);
 
     let mut content = String::from('\u{feff}');
     content.push_str(&ledger);
@@ -688,100 +482,100 @@ pub(crate) fn build_ledger_csv(invoices: &[Invoice]) -> String {
     lines.join("\n")
 }
 
-/// Rename invoice files on disk to a canonical format:
-/// `{invoice_type}_{invoice_number}_{seller_name}.{extension}`
+/// Rename the stored files of the given invoices (of all invoices when `ids` is
+/// empty) to the standard name used at import:
+/// `{invoice number}-{content}-{amount}-{date}.{ext}`.
 ///
-/// Files that have no `file_path` or no `invoice_type` are skipped.
-/// Existing files are moved via `std::fs::rename`; the database `file_path`
-/// column is updated to reflect the new location.
-///
-/// If `ids` is empty or None, all invoices are renamed (matching Electron behavior).
+/// Invoices without a number, files that are missing, and files that already
+/// carry their standard name are left alone; an existing file is never
+/// overwritten. Returns how many files were renamed.
 #[tauri::command]
-pub fn invoices_batch_rename(ids: Option<Vec<i64>>) -> AppResult<()> {
+pub fn invoices_batch_rename(ids: Option<Vec<i64>>) -> AppResult<String> {
     with_conn(|conn| {
-        let query = match &ids {
+        let sql = match &ids {
             Some(ids) if !ids.is_empty() => {
-                let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
-                format!(
-                    "SELECT id, file_path, file_type, invoice_type, invoice_number, seller_name FROM invoices WHERE id IN ({})",
-                    placeholders.join(",")
-                )
+                let placeholders = vec!["?"; ids.len()].join(",");
+                format!("SELECT {} FROM invoices WHERE id IN ({placeholders})", SELECT_COLUMNS)
             }
-            _ => {
-                "SELECT id, file_path, file_type, invoice_type, invoice_number, seller_name FROM invoices".to_string()
-            }
+            _ => format!("SELECT {} FROM invoices", SELECT_COLUMNS),
         };
+        let id_params: Vec<&dyn rusqlite::types::ToSql> = ids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|id| id as &dyn rusqlite::types::ToSql)
+            .collect();
+        let invoices: Vec<Invoice> = conn
+            .prepare(&sql)?
+            .query_map(id_params.as_slice(), invoice_from_row)?
+            .collect::<Result<_, _>>()?;
 
-        let mut stmt = conn.prepare(&query)?;
-        let id_refs: Vec<&dyn rusqlite::types::ToSql> = match &ids {
-            Some(ids) => ids.iter().map(|id| id as &dyn rusqlite::types::ToSql).collect(),
-            None => vec![],
-        };
-
-        let rows: Vec<(i64, String, String, Option<String>, Option<String>, Option<String>)> = stmt
-            .query_map(id_refs.as_slice(), |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        for (id, file_path, _file_type, invoice_type_opt, invoice_number_opt, seller_name_opt) in rows {
-            let src = std::path::Path::new(&file_path);
-            if !src.exists() {
+        let mut renamed = 0usize;
+        for invoice in &invoices {
+            if invoice.invoice_number.as_deref().unwrap_or_default().is_empty() {
                 continue;
             }
-
-            let invoice_type = match invoice_type_opt {
-                Some(ref t) if !t.is_empty() => t.clone(),
-                _ => continue,
-            };
-            let invoice_number = invoice_number_opt.unwrap_or_default();
-            let seller_name = seller_name_opt.unwrap_or_default();
-
-            // Sanitise components for use in a filename.
-            let sanitise = |s: &str| -> String {
-                s.chars()
-                    .map(|c| {
-                        if c.is_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect::<String>()
-            };
-
-            let new_name = format!(
-                "{}_{}_{}{}",
-                sanitise(&invoice_type),
-                sanitise(&invoice_number),
-                sanitise(&seller_name),
-                src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default(),
-            );
-
-            let dest = src.with_file_name(new_name);
-
-            if src == dest {
+            let source = std::path::Path::new(&invoice.file_path);
+            if !source.is_file() {
                 continue;
             }
-
-            if std::fs::rename(&src, &dest).is_ok() {
-                let new_path_str = dest.to_string_lossy().to_string();
+            let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("pdf");
+            let standard_name =
+                crate::services::invoice_files::build_standard_file_name(&parsed_of(invoice), ext);
+            if invoice.file_name.as_deref() == Some(standard_name.as_str()) {
+                continue;
+            }
+            let destination = source.with_file_name(&standard_name);
+            if destination == source {
+                // Already stored under the standard name; only the record lags behind.
                 let _ = conn.execute(
-                    "UPDATE invoices SET file_path = ? WHERE id = ?",
-                    rusqlite::params![new_path_str, id],
+                    "UPDATE invoices SET file_name = ?1 WHERE id = ?2",
+                    rusqlite::params![standard_name, invoice.id],
                 );
+                continue;
+            }
+            if destination.exists() {
+                log::warn!(
+                    "[invoices] Not renaming '{}': '{}' already exists",
+                    invoice.file_path,
+                    destination.display()
+                );
+                continue;
+            }
+            match std::fs::rename(source, &destination) {
+                Ok(()) => {
+                    conn.execute(
+                        "UPDATE invoices SET file_path = ?1, file_name = ?2 WHERE id = ?3",
+                        rusqlite::params![destination.to_string_lossy(), standard_name, invoice.id],
+                    )?;
+                    renamed += 1;
+                }
+                Err(e) => log::warn!("[invoices] Could not rename '{}': {}", invoice.file_path, e),
             }
         }
 
-        Ok(())
+        let detail = serde_json::json!({ "renamed": renamed }).to_string();
+        crate::services::db::log_operation(conn, "invoice_batch_rename", Some("invoice"), None, Some(&detail));
+        Ok(format!("已重命名 {renamed} 个文件"))
     })
+}
+
+/// The invoice's parsed fields, as the standard-name builder expects them.
+fn parsed_of(invoice: &Invoice) -> ParsedInvoice {
+    ParsedInvoice {
+        invoice_number: invoice.invoice_number.clone(),
+        invoice_code: invoice.invoice_code.clone(),
+        invoice_date: invoice.invoice_date.clone(),
+        invoice_type: invoice.invoice_type.clone(),
+        seller_name: invoice.seller_name.clone(),
+        seller_tax_id: invoice.seller_tax_id.clone(),
+        buyer_name: invoice.buyer_name.clone(),
+        buyer_tax_id: invoice.buyer_tax_id.clone(),
+        amount: invoice.amount,
+        tax_amount: invoice.tax_amount,
+        total_amount: invoice.total_amount,
+        invoice_content: invoice.invoice_content.clone(),
+    }
 }
 
 /// Open the invoice's file with whatever application the system uses for its type.

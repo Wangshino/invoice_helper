@@ -72,7 +72,7 @@ pub struct UpdateInvoiceParams {
     pub category: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InvoiceFilters {
     pub status: Option<String>,

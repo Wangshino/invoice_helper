@@ -242,3 +242,13 @@ node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt
 
 **尚未实测的部分**：IMAP 传输（登录、选文件夹、取邮件）。附件识别、MIME 解析、入库流程有单元测试和本地样本集成测试覆盖，但连接真实邮箱的整条链路需要用真实账户验证一次。
 
+### 备份与恢复
+
+逻辑在 `src-tauri/src/services/backup.rs`，`commands/backup.rs` 只负责对话框和操作日志。
+
+- **备份**是一个 ZIP：`manifest.json`（格式版本、应用版本、时间、数量）、`data/invoice-helper.db`（用 SQLite 在线备份接口生成的一致性快照，单文件、不带 WAL）、`invoices/` 下全部发票文件。
+- **恢复**先把压缩包解到暂存目录，只接收 `data/invoice-helper.db`、`data/invoice-helper.db-wal` 和 `invoices/<文件名>`，其余条目忽略；然后校验数据库（`PRAGMA integrity_check`、`schema_version` 不高于当前版本），通过后才动现有数据。
+- 替换前把现有数据整体挪进 `<应用数据目录>/pre-restore-<时间戳>/`，只保留最近一份；安装过程中任何一步失败都会自动回滚。
+- 恢复后把发票记录里的文件路径改指向当前位置，所以换电脑或换用户账户恢复后也能预览。
+- 早期 Tauri 版的恢复是直接把选中的文件覆盖到数据库上，选到本应用导出的 ZIP 会把数据库毁掉；Electron 版导出的 ZIP 与现在的布局兼容，可以直接恢复。
+

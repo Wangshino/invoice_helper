@@ -23,7 +23,8 @@
     "build:linux": "npm run build && electron-builder --linux --publish never",
     "tauri": "tauri",
     "dev:tauri": "tauri dev",
-    "build:tauri": "tauri build"
+    "build:tauri": "tauri build",
+    "build:tauri:universal": "tauri build --target universal-apple-darwin"
   },
   "dependencies": {
     "@ant-design/icons": "^6.1.1",

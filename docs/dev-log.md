@@ -263,3 +263,24 @@ node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt
 
 **开发机注意**：本机的 Tauri 库里已有测试数据，所以启动时不会自动导入 Electron 版的那 10 张发票。想验证导入，需要先把 `~/Library/Application Support/com.invoice-helper` 移走。
 
+### 返回值对照
+
+前端只按类型声明取值，和 Rust 的实际返回值之间没有自动校验，所以把每个命令的返回值与 Electron 版（`src/main/ipc/index.ts` 里各处理器的 `IpcResult<…>`）逐一对照了一遍，修掉两处：
+
+- **CSV 导出**：Electron 版弹保存对话框、写带 BOM 的中文台账、返回「已导出 N 条到 路径」；Rust 版把内部字段的英文 CSV 直接当字符串返回，界面会把整份 CSV 弹出来。现在与 Electron 一致（`build_ledger_csv`）。没有 BOM 时 Windows 上的 Excel 会把中文显示成乱码。
+- **邮件预览**：前端读 `html`，Rust 返回的键名是 `body`，预览一直是空的。
+
+其余命令一致。以后新增或修改命令时，记得同时核对 `src/shared/types.ts` 里的声明、适配层和 Rust 三处。
+
+### 跨平台细节与打包（macOS + Windows）
+
+- 打开文件和链接改用官方 `tauri-plugin-opener`（`open_path` / `open_url`），不再各自调用 `open`、`cmd /C start`、`xdg-open`。Windows 上原来的写法会闪命令行窗口，路径含 `&` 等字符时还会出错。`tauri-plugin-shell` 随之移除。
+- 文件名统一走 `services/invoice_files.rs` 的清洗，`*`、`:`、`?` 等 Windows 非法字符替换为 `_`。
+- `tauri.conf.json`：打包目标明确为 `app`、`dmg`、`nsis`；macOS 设置 `signingIdentity: "-"` 做 ad-hoc 签名——Apple Silicon 上完全不签名会被系统报成「已损坏」。因为没有开发者账号，应用不做公证，用户首次打开仍需在「系统设置 → 隐私与安全性」里放行。
+- `npm run build:tauri:universal` 打出同时支持 Intel 和 Apple Silicon 的包（需要 `rustup target add x86_64-apple-darwin`）。
+- OpenSSL 不在 macOS 和 Windows 的构建里（两边的 `native-tls` 分别用系统的 Security 框架和 SChannel），CI 不需要编译它。
+
+### CI
+
+`.github/workflows/build.yml` 从 Electron 流程换成 Tauri：推送到 `main`、`feat/**` 或提 PR 时，在 macOS 和 Windows 上各跑一遍 `cargo test --locked` 并构建安装包上传；推送 `v*` 标签时额外创建一个**草稿** Release，附上 DMG 和 Windows 安装包。Windows 上没有测试环境，所以 CI 的 Windows 测试是目前唯一能实际执行 Windows 分支代码的地方。
+

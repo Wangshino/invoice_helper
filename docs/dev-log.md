@@ -284,6 +284,16 @@ node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt
 
 `.github/workflows/build.yml` 从 Electron 流程换成 Tauri：推送到 `main`、`feat/**` 或提 PR 时，在 macOS 和 Windows 上各跑一遍 `cargo test --locked` 并构建安装包上传；推送 `v*` 标签时额外创建一个**草稿** Release，附上 DMG 和 Windows 安装包。Windows 上没有测试环境，所以 CI 的 Windows 测试是目前唯一能实际执行 Windows 分支代码的地方。
 
+**排查 CI 失败**：任务日志需要登录才能看。工作流在 Rust 测试失败时会把失败测试名和每条 panic / 编译错误写进错误标注（「Report test failures」步骤），不用登录就能读：先从 `https://api.github.com/repos/Wangshino/invoice_helper/actions/runs?branch=<分支>` 拿到运行 id，再查 `/actions/runs/<id>/jobs` 拿到任务 id，最后查 `/check-runs/<任务id>/annotations`。未登录限额每小时 60 次，轮询间隔不要小于 60 秒。
+
+**图标必须用官方工具生成**：第一次跑 Windows CI 时编译就失败了，原因是 `src-tauri/icons/` 下的 `icon.ico`、`icon.icns` 其实是改了扩展名的 128×128 PNG（纯色方块占位图）。Windows 的资源编译器不接受 PNG 当图标（`tauri-winres` 报 `RC.EXE failed to compile specified resource file`），macOS 包里的 icns 同样是坏的。重新生成：
+
+```bash
+npm run tauri -- icon src/renderer/src/assets/icon.svg -o src-tauri/icons
+```
+
+它会顺带生成移动端和 Windows 商店的图标，用不到的可以删掉。
+
 ### 自动更新
 
 - **密钥对**由官方工具生成：`npm run tauri -- signer generate -w ~/.tauri/invoice-helper-updater.key --ci`。私钥是 `~/.tauri/invoice-helper-updater.key`（权限 600），**务必备份到别处**：私钥丢失后，已安装的应用再也验不过新版本，只能重新发布一份带新公钥的安装包让用户手动升级。公钥写在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，不是秘密。

@@ -286,6 +286,8 @@ node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt
 
 **排查 CI 失败**：任务日志需要登录才能看。工作流在 Rust 测试失败时会把失败测试名和每条 panic / 编译错误写进错误标注（「Report test failures」步骤），不用登录就能读：先从 `https://api.github.com/repos/Wangshino/invoice_helper/actions/runs?branch=<分支>` 拿到运行 id，再查 `/actions/runs/<id>/jobs` 拿到任务 id，最后查 `/check-runs/<任务id>/annotations`。未登录限额每小时 60 次，轮询间隔不要小于 60 秒。
 
+**选 action 版本时注意运行时**：GitHub 已弃用 Node.js 20 运行时，声明 `using: node20` 的 action 会被强制改在 Node 24 上运行，并在每次运行时给出警告。新增或升级 action 时，确认它的大版本以 Node 24 为基准（例如 `actions/upload-artifact` 要用 v5 以上）。查运行时可以看该版本的 `action.yml` 里的 `using:` 字段。
+
 **图标必须用官方工具生成**：第一次跑 Windows CI 时编译就失败了，原因是 `src-tauri/icons/` 下的 `icon.ico`、`icon.icns` 其实是改了扩展名的 128×128 PNG（纯色方块占位图）。Windows 的资源编译器不接受 PNG 当图标（`tauri-winres` 报 `RC.EXE failed to compile specified resource file`），macOS 包里的 icns 同样是坏的。重新生成：
 
 ```bash

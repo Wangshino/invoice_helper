@@ -27,6 +27,16 @@ pub fn run() {
         // In-app updates, and the relaunch needed to start the new version on macOS.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // Remember the window size between starts. Only the size and the maximized
+        // state: a saved position can end up off-screen once the monitors change.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             commands::invoices::invoices_get_all,
             commands::invoices::invoices_get_by_id,

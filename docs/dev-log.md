@@ -317,3 +317,27 @@ IH_UPDATER_SIGNATURE="$PWD/target/aarch64-apple-darwin/release/bundle/macos/Invo
   cargo test --lib release_artifact -- --ignored
 ```
 
+### Windows 实测后的修复（2026-11-30）
+
+在 Windows 上试用后报了四个问题，逐条查到根因；随后把 Electron 版每个处理器的**行为**（不只是返回值）和 Rust 版对照了一遍，又修了一批。之前的对照审计只看了返回值的形状，这是个教训：移植的正确性要靠“在真实数据上跑一遍”来验证，不能只靠读代码。
+
+| 现象 | 根因 | 修法 |
+|------|------|------|
+| 发票搜索不生效 | 三个问题叠加：联接全文索引表时用了别名 `fts`，而 `MATCH` 左边必须是表名，SQL 在准备阶段就报 `no such column: fts`；列名没加表前缀，与索引表的同名列冲突；短词（少于 3 个字）trigram 索引无法匹配，Electron 版的 LIKE 回退没有移植 | 新模块 `services/invoice_query.rs` 统一列表、导出等处的查询；完整表名 + 前缀列；所有词都 ≥3 字才走索引，否则逐词 LIKE 取交集 |
+| 金额筛选结果不对 | 按不含税金额（`amount`）筛，Electron 版和界面都是价税合计 | 改为 `total_amount` |
+| 匹配结果可疑 | 算法把所有未报销发票金额的总和当作表长，发票一多就卡死；差值取了绝对值而界面按正负判断；只返回“下方/上方各一个”而不是最接近的三个 | 按 Electron 的思路重写：只算到目标 + ¥100，三个最接近的组合，带符号差值；候选太多时按金额均匀取样（Electron 版只取最小的 30 张，目标大时凑不出来）；计算放到后台线程 |
+| 同步邮件报 `SELECT Unsafe Login. Please contact kefu@188.com` | 网易邮箱要求客户端登录后先发 `ID` 命令（RFC 2971）表明身份；Electron 版用的 imapflow 会自动发，Rust 版没有 | `imap.rs` 的 `login_blocking` 登录后查能力，支持 `ID` 就发送 |
+| 旧版的操作日志看不到 | 旧版数据导入时把 `operation_logs` 排除在外了 | 纳入导入表列表 |
+| 编辑发票的日志显示 SQL 片段 | 记录的是 `seller_name = ?` 这类 SET 片段 | 记录 camelCase 字段名 |
+| 发送报销邮件失败（默认设置下必然） | 一律强制 STARTTLS，而表单默认的 465 端口是隐式 TLS | 465 用隐式 TLS，其它端口 STARTTLS（可用时） |
+| 自定义邮件模板不生效 | 读取的是 `email_template_subject` / `email_template_body`，而设置页保存在 `reimbursement_email_template`（JSON） | 按设置页的键和格式读取，读不到时回落默认模板 |
+| 发件账户选错 | 找“邮箱等于收件人”的账户；Electron 版是设置里的默认账户，否则第一个 | `sender_account()` |
+| 附件文件不存在时整封失败 | 多于 2 个附件时不过滤就打包 | 先过滤存在的文件 |
+| 批量重命名 | 命名规则与导入不一致，且不更新 `file_name`、不返回消息 | 统一用标准文件名，同步更新两列，返回数量 |
+| 窗口大小不记忆 | Electron 版有窗口状态持久化，Rust 版没有 | `tauri-plugin-window-state`，只记尺寸和最大化状态 |
+| 报销单写入 | 没有事务，中途失败会留下半截数据 | 创建 / 修改 / 删除放进事务 |
+
+另外把发送邮件里“在阻塞线程里再起一个 tokio 运行时”的多余包装去掉了。
+
+**这次没能实测的**：网易邮箱的同步（需要真实账户）、发送邮件（同上）、Windows 上的任何一项——都等 Windows 上复测。
+

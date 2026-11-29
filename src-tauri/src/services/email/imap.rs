@@ -101,10 +101,42 @@ fn login_blocking(
 ) -> Result<ImapSession, String> {
     let client = connect_tls_sync(&host, port)?;
 
-    let session = smol::block_on(client.login(&user, &password))
+    let mut session = smol::block_on(client.login(&user, &password))
         .map_err(|(err, _client)| format!("IMAP login failed for '{}': {}", user, err))?;
 
+    identify_to_server(&mut session);
+
     Ok(session)
+}
+
+/// Tell the server which program is talking to it ([RFC 2971]).
+///
+/// Some providers — among them NetEase's 163, 126 and 188 mailboxes — answer
+/// every command after login with "Unsafe Login. Please contact kefu@… for
+/// help" until the client has sent an `ID` command. The mail library of the
+/// Electron build sent it on its own. Servers without the extension are left
+/// alone, and a failing `ID` is not fatal.
+fn identify_to_server(session: &mut ImapSession) {
+    let supports_id = match smol::block_on(session.capabilities()) {
+        Ok(capabilities) => capabilities.has_str("ID"),
+        Err(e) => {
+            log::warn!("[IMAP] Could not read the server capabilities: {}", e);
+            return;
+        }
+    };
+    if !supports_id {
+        return;
+    }
+
+    let identification = [
+        ("name", Some("Invoice Helper")),
+        ("version", Some(env!("CARGO_PKG_VERSION"))),
+        ("contact", Some("https://github.com/Wangshino/invoice_helper")),
+    ];
+    match smol::block_on(session.id(identification)) {
+        Ok(_) => log::info!("[IMAP] Identified the client to the server"),
+        Err(e) => log::warn!("[IMAP] ID command failed: {}", e),
+    }
 }
 
 // ============================================================

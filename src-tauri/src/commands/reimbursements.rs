@@ -188,6 +188,12 @@ pub fn reimbursements_get_by_id(id: i64) -> AppResult<Reimbursement> {
 #[tauri::command]
 pub fn reimbursements_create(params: CreateReimbursementParams) -> AppResult<Reimbursement> {
     db::with_conn(|conn| {
+        // All of it or none of it: the reimbursement, its invoice links and the
+        // invoices' statuses change together.
+        let mut tx = conn.unchecked_transaction()?;
+        tx.set_drop_behavior(rusqlite::DropBehavior::Rollback);
+        let conn = &tx;
+
         let status = params.status.unwrap_or_else(|| "draft".to_string());
 
         conn.execute(
@@ -249,6 +255,7 @@ pub fn reimbursements_create(params: CreateReimbursementParams) -> AppResult<Rei
 
         let detail = serde_json::json!({ "title": params.title }).to_string();
         crate::services::db::log_operation(conn, "reimbursement_create", Some("reimbursement"), Some(id), Some(&detail));
+        tx.commit()?;
 
         Ok(reimbursement)
     })
@@ -257,6 +264,10 @@ pub fn reimbursements_create(params: CreateReimbursementParams) -> AppResult<Rei
 #[tauri::command]
 pub fn reimbursements_update(id: i64, params: UpdateReimbursementParams) -> AppResult<()> {
     db::with_conn(|conn| {
+        let mut tx = conn.unchecked_transaction()?;
+        tx.set_drop_behavior(rusqlite::DropBehavior::Rollback);
+        let conn = &tx;
+
         // Verify the reimbursement exists
         let exists: bool = conn
             .query_row(
@@ -365,6 +376,7 @@ pub fn reimbursements_update(id: i64, params: UpdateReimbursementParams) -> AppR
                 conn.execute(&update_sql, update_refs.as_slice())?;
             }
         }
+        tx.commit()?;
 
         Ok(())
     })
@@ -373,6 +385,10 @@ pub fn reimbursements_update(id: i64, params: UpdateReimbursementParams) -> AppR
 #[tauri::command]
 pub fn reimbursements_remove(id: i64) -> AppResult<()> {
     db::with_conn(|conn| {
+        let mut tx = conn.unchecked_transaction()?;
+        tx.set_drop_behavior(rusqlite::DropBehavior::Rollback);
+        let conn = &tx;
+
         // First, revert associated invoices to unreimbursed
         conn.execute(
             "UPDATE invoices SET status = 'unreimbursed', reimbursement_id = NULL
@@ -392,9 +408,103 @@ pub fn reimbursements_remove(id: i64) -> AppResult<()> {
                 id
             )));
         }
+        tx.commit()?;
 
         Ok(())
     })
+}
+
+/// Settings key naming the account reimbursements are sent from.
+const DEFAULT_SENDER_ACCOUNT_ID: &str = "default_sender_account_id";
+
+/// Settings key holding the email template as JSON, as the settings page saves it.
+const EMAIL_TEMPLATE: &str = "reimbursement_email_template";
+
+/// The mail account a reimbursement is sent from.
+struct SenderAccount {
+    smtp_host: String,
+    smtp_port: i64,
+    email: String,
+    encrypted_password: String,
+}
+
+/// The account chosen as default in the settings, else the first one.
+fn sender_account(conn: &rusqlite::Connection) -> AppResult<SenderAccount> {
+    use rusqlite::OptionalExtension as _;
+
+    let from_row = |row: &rusqlite::Row| {
+        Ok(SenderAccount {
+            smtp_host: row.get(0)?,
+            smtp_port: row.get(1)?,
+            email: row.get(2)?,
+            encrypted_password: row.get(3)?,
+        })
+    };
+
+    let preferred: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [DEFAULT_SENDER_ACCOUNT_ID],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let chosen = match preferred.and_then(|id| id.parse::<i64>().ok()) {
+        Some(id) => conn
+            .query_row(
+                "SELECT smtp_host, smtp_port, email, password FROM email_accounts WHERE id = ?1",
+                [id],
+                from_row,
+            )
+            .optional()?,
+        None => None,
+    };
+    let account = match chosen {
+        Some(account) => Some(account),
+        None => conn
+            .query_row(
+                "SELECT smtp_host, smtp_port, email, password FROM email_accounts ORDER BY created_at DESC LIMIT 1",
+                [],
+                from_row,
+            )
+            .optional()?,
+    };
+    account.ok_or_else(|| AppError::Custom("未配置邮箱账户，请先在「邮箱设置」中添加账户".into()))
+}
+
+/// The email template as the settings page saves it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmailTemplate {
+    subject_template: String,
+    body_template: String,
+}
+
+/// The subject and body to use: the saved template, or the built-in default,
+/// with the overrides of the call applied on top.
+fn email_templates(
+    conn: &rusqlite::Connection,
+    options: Option<&SendEmailOptions>,
+) -> AppResult<(String, String)> {
+    use rusqlite::OptionalExtension as _;
+
+    let saved: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [EMAIL_TEMPLATE],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let template = saved
+        .and_then(|raw| serde_json::from_str::<EmailTemplate>(&raw).ok())
+        .unwrap_or_else(|| EmailTemplate {
+            subject_template: crate::services::email::smtp::default_email_template_subject(),
+            body_template: crate::services::email::smtp::default_email_template_body(),
+        });
+
+    Ok((
+        options.and_then(|o| o.custom_subject.clone()).unwrap_or(template.subject_template),
+        options.and_then(|o| o.custom_body.clone()).unwrap_or(template.body_template),
+    ))
 }
 
 #[tauri::command]
@@ -424,68 +534,34 @@ pub async fn reimbursements_send_email(
     let invoices =
         db::with_conn(|conn| load_invoices_for_reimbursement(conn, id).map_err(AppError::Db))?;
 
-    // 2. Determine email_to: prefer the provided parameter, fall back to reimbursement.email_to
+    // 2. Recipient: the given address, else the one recorded on the reimbursement
     let email_to = email_to.unwrap_or_else(|| reimbursement.email_to.clone().unwrap_or_default());
-    let (smtp_host, smtp_port, email, encrypted_password) = db::with_conn(|conn| {
-        // Try to find the account whose email matches email_to
-        let result = conn.query_row(
-            "SELECT smtp_host, smtp_port, email, password FROM email_accounts WHERE email = ?1 LIMIT 1",
-            rusqlite::params![email_to],
-            |row| Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            )),
-        );
-        match result {
-            Ok(account) => Ok(account),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                // Fall back to first account
-                conn.query_row(
-                    "SELECT smtp_host, smtp_port, email, password FROM email_accounts LIMIT 1",
-                    [],
-                    |row| Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    )),
-                )
-                .map_err(AppError::Db)
-            }
-            Err(e) => Err(AppError::Db(e)),
-        }
-    }).map_err(|e| AppError::Custom(format!("No email account configured: {}", e)))?;
+    if !email_to.contains('@') {
+        return Err(AppError::Custom("请输入有效的收件人邮箱".into()));
+    }
+
+    // 3. Sending account
+    let SenderAccount {
+        smtp_host,
+        smtp_port,
+        email,
+        encrypted_password,
+    } = db::with_conn(sender_account)?;
 
     // 3. Decrypt the email account password
     let password = crate::services::crypto::decrypt_secret(&encrypted_password)
         .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
 
-    // 4. Load email template from settings, or use defaults (or custom overrides from options)
-    let (subject_template, body_template) = db::with_conn(|conn| {
-        let subject: Result<String, rusqlite::Error> = conn.query_row(
-            "SELECT value FROM settings WHERE key = 'email_template_subject'",
-            rusqlite::params![],
-            |row| row.get(0),
-        );
-        let subject = subject.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_subject());
-        let body: Result<String, rusqlite::Error> = conn.query_row(
-            "SELECT value FROM settings WHERE key = 'email_template_body'",
-            rusqlite::params![],
-            |row| row.get(0),
-        );
-        let body = body.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_body());
-        Ok::<_, AppError>((subject, body))
-    })?;
+    // 4. Subject and body
+    let (subject_template, body_template) = db::with_conn(|conn| email_templates(conn, options.as_ref()))?;
 
-    // Use custom subject/body from options if provided
-    let subject_template = options.as_ref().and_then(|o| o.custom_subject.clone()).unwrap_or(subject_template);
-    let body_template = options.as_ref().and_then(|o| o.custom_body.clone()).unwrap_or(body_template);
-
-    // 5. Build invoice JSON for template rendering and collect file paths
+    // 5. Build invoice JSON for template rendering and collect the files that exist
     let invoice_count = invoices.len();
-    let attachment_paths: Vec<String> = invoices.iter().map(|inv| inv.file_path.clone()).collect();
+    let attachment_paths: Vec<String> = invoices
+        .iter()
+        .map(|inv| inv.file_path.clone())
+        .filter(|path| std::path::Path::new(path).is_file())
+        .collect();
     let invoices_json: Vec<serde_json::Value> = invoices
         .iter()
         .map(|inv| {
@@ -528,33 +604,31 @@ pub async fn reimbursements_send_email(
         &invoice_table_html,
     );
 
-    // 7. Send via SMTP (spawn_blocking because lettre's async transport is runtime-independent)
+    // 7. Send via SMTP
     let attachment_count = attachment_paths.len() as i64;
-    let smtp_port = smtp_port as u16;
+    let archive_name = format!(
+        "发票附件_{}.zip",
+        crate::services::invoice_files::sanitize_component(&reimbursement.title)
+    );
 
-    // Keep copies for DB update after the closure moves the originals
+    // Keep copies for DB update after the send
     let db_email_to = email_to.clone();
     let db_subject = subject.clone();
     let db_body_html = body_html.clone();
 
-    tokio::task::spawn_blocking(move || {
-        // Use a dedicated tokio runtime for the async SMTP call
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| format!("Failed to create runtime: {}", e))?;
-        rt.block_on(crate::services::email::smtp::send_email(
-            &smtp_host,
-            smtp_port,
-            &email,
-            &password,
-            &email_to,
-            &subject,
-            &body_html,
-            &attachment_paths,
-        ))
-    })
+    crate::services::email::smtp::send_email(
+        &smtp_host,
+        smtp_port as u16,
+        &email,
+        &password,
+        &email_to,
+        &subject,
+        &body_html,
+        &attachment_paths,
+        &archive_name,
+    )
     .await
-    .map_err(|e| AppError::Custom(format!("Email task failed: {}", e)))?
-    .map_err(|e| AppError::Custom(e))?;
+    .map_err(AppError::Custom)?;
 
     // 8. Update reimbursement status and record sent_email
     db::with_conn(|conn| {
@@ -630,26 +704,8 @@ pub fn reimbursements_preview_email(
     let invoices =
         db::with_conn(|conn| load_invoices_for_reimbursement(conn, id).map_err(AppError::Db))?;
 
-    // 2. Load email template from settings, or use defaults
-    let (subject_template, body_template) = db::with_conn(|conn| {
-        let subject: Result<String, rusqlite::Error> = conn.query_row(
-            "SELECT value FROM settings WHERE key = 'email_template_subject'",
-            rusqlite::params![],
-            |row| row.get(0),
-        );
-        let subject = subject.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_subject());
-        let body: Result<String, rusqlite::Error> = conn.query_row(
-            "SELECT value FROM settings WHERE key = 'email_template_body'",
-            rusqlite::params![],
-            |row| row.get(0),
-        );
-        let body = body.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_body());
-        Ok::<_, AppError>((subject, body))
-    })?;
-
-    // Use custom subject/body from options if provided
-    let subject_template = options.as_ref().and_then(|o| o.custom_subject.clone()).unwrap_or(subject_template);
-    let body_template = options.as_ref().and_then(|o| o.custom_body.clone()).unwrap_or(body_template);
+    // 2. Subject and body
+    let (subject_template, body_template) = db::with_conn(|conn| email_templates(conn, options.as_ref()))?;
 
     // 3. Build invoice JSON for template rendering
     let invoice_count = invoices.len();
@@ -699,4 +755,116 @@ pub fn reimbursements_preview_email(
         "subject": rendered_subject,
         "html": rendered_body,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDatabase(std::path::PathBuf, rusqlite::Connection);
+
+    impl TempDatabase {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ih-reimbursements-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let conn = db::initialize_file(&dir.join("test.db")).expect("database");
+            TempDatabase(dir, conn)
+        }
+    }
+
+    impl Drop for TempDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The sending account, without `unwrap()`: the struct holds an (encrypted)
+    /// password and deliberately does not implement `Debug`.
+    fn sender(conn: &rusqlite::Connection) -> SenderAccount {
+        match sender_account(conn) {
+            Ok(account) => account,
+            Err(e) => panic!("no sending account: {e}"),
+        }
+    }
+
+    #[test]
+    fn the_saved_template_is_used_unless_overridden() {
+        let database = TempDatabase::new("template");
+        let conn = &database.1;
+
+        // Nothing saved: the built-in default.
+        let (subject, body) = email_templates(conn, None).unwrap();
+        assert_eq!(subject, crate::services::email::smtp::default_email_template_subject());
+        assert_eq!(body, crate::services::email::smtp::default_email_template_body());
+
+        // The settings page saves one JSON document under this key.
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                EMAIL_TEMPLATE,
+                r#"{"subjectTemplate":"费用 {{title}}","bodyTemplate":"<p>{{invoiceCount}} 张</p>"}"#
+            ],
+        )
+        .unwrap();
+        let (subject, body) = email_templates(conn, None).unwrap();
+        assert_eq!(subject, "费用 {{title}}");
+        assert_eq!(body, "<p>{{invoiceCount}} 张</p>");
+
+        // A custom subject or body given for this one email wins.
+        let options = SendEmailOptions {
+            custom_subject: Some("仅本次".into()),
+            custom_body: None,
+        };
+        let (subject, body) = email_templates(conn, Some(&options)).unwrap();
+        assert_eq!(subject, "仅本次");
+        assert_eq!(body, "<p>{{invoiceCount}} 张</p>");
+
+        // An unreadable saved template falls back to the default instead of failing.
+        conn.execute(
+            "UPDATE settings SET value = 'not json' WHERE key = ?1",
+            [EMAIL_TEMPLATE],
+        )
+        .unwrap();
+        let (subject, _) = email_templates(conn, None).unwrap();
+        assert_eq!(subject, crate::services::email::smtp::default_email_template_subject());
+    }
+
+    #[test]
+    fn the_sending_account_is_the_preferred_one_else_the_first() {
+        let database = TempDatabase::new("sender");
+        let conn = &database.1;
+
+        // No account: a message that tells the user what to do.
+        let error = match sender_account(conn) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("there is no account yet"),
+        };
+        assert!(error.contains("邮箱设置"), "{error}");
+
+        conn.execute_batch(
+            "INSERT INTO email_accounts (id, name, email, imap_host, smtp_host, password, created_at)
+               VALUES (1, 'old', 'old@example.com', 'imap.example.com', 'smtp.old', 'x', '2026-01-01 00:00:00'),
+                      (2, 'new', 'new@example.com', 'imap.example.com', 'smtp.new', 'x', '2026-02-01 00:00:00');",
+        )
+        .unwrap();
+
+        // Nothing preferred: the first one of the list, which is the newest.
+        assert_eq!(sender(conn).smtp_host, "smtp.new");
+
+        // A preferred account that exists is used.
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, '1')",
+            [DEFAULT_SENDER_ACCOUNT_ID],
+        )
+        .unwrap();
+        assert_eq!(sender(conn).smtp_host, "smtp.old");
+
+        // One that no longer exists falls back to the first.
+        conn.execute(
+            "UPDATE settings SET value = '99' WHERE key = ?1",
+            [DEFAULT_SENDER_ACCOUNT_ID],
+        )
+        .unwrap();
+        assert_eq!(sender(conn).smtp_host, "smtp.new");
+    }
 }

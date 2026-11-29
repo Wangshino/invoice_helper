@@ -1,14 +1,22 @@
 use lettre::message::header::ContentType;
-use lettre::message::{Attachment, MultiPart, SinglePart};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use std::io::Write as IoWrite;
 use std::path::Path;
 
-/// Send an email via SMTP with optional ZIP attachments.
+/// How the sender shows up in the recipient's mailbox.
+const SENDER_NAME: &str = "发票管理助手";
+
+/// Send an email via SMTP with optional attachments.
 ///
-/// If `attachment_paths` has more than 2 entries, they are compressed into a single ZIP file
-/// and attached as one file. Otherwise each file is attached individually.
+/// At most two attachments are attached as they are; more are compressed into
+/// one ZIP named `archive_name`. `attachment_paths` must only name existing files.
+///
+/// The encryption follows the port, as mail clients do it: 465 speaks TLS from
+/// the first byte, every other port starts in clear and upgrades with STARTTLS
+/// when the server offers it.
 pub async fn send_email(
     smtp_host: &str,
     smtp_port: u16,
@@ -18,6 +26,7 @@ pub async fn send_email(
     subject: &str,
     body_html: &str,
     attachment_paths: &[String],
+    archive_name: &str,
 ) -> Result<(), String> {
     // Build email message
     let from: lettre::Address = user
@@ -26,9 +35,10 @@ pub async fn send_email(
     let recipient: lettre::Address = to
         .parse()
         .map_err(|e| format!("Invalid to address '{}': {}", to, e))?;
+    let sender = Mailbox::new(Some(SENDER_NAME.to_string()), from);
 
     let email_builder = Message::builder()
-        .from(from.into())
+        .from(sender)
         .to(recipient.into())
         .subject(subject.to_string());
 
@@ -46,7 +56,7 @@ pub async fn send_email(
             let zip_data = create_zip_from_files(attachment_paths).map_err(|e| e.to_string())?;
             let zip_content_type =
                 ContentType::parse("application/zip").unwrap_or_else(|_| ContentType::TEXT_PLAIN);
-            let attachment = Attachment::new("invoice_attachments.zip".to_string())
+            let attachment = Attachment::new(archive_name.to_string())
                 .body(zip_data, zip_content_type);
             multipart = multipart.singlepart(attachment);
         } else {
@@ -74,10 +84,19 @@ pub async fn send_email(
         .multipart(multipart)
         .map_err(|e| format!("Failed to build email: {}", e))?;
 
-    // Create SMTP transport with STARTTLS
-    let transport = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(smtp_host)
-        .map_err(|e| format!("Failed to create SMTP transport: {}", e))?
-        .port(smtp_port)
+    // Create the SMTP transport; see the function docs for the encryption modes.
+    let builder = if smtp_port == 465 {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(smtp_host)
+            .map_err(|e| format!("Failed to create SMTP transport: {}", e))?
+            .port(smtp_port)
+    } else {
+        let tls = TlsParameters::new(smtp_host.to_string())
+            .map_err(|e| format!("Invalid SMTP host '{}': {}", smtp_host, e))?;
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(smtp_host)
+            .port(smtp_port)
+            .tls(Tls::Opportunistic(tls))
+    };
+    let transport = builder
         .credentials(Credentials::new(user.to_string(), password.to_string()))
         .build();
 

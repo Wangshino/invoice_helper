@@ -226,7 +226,8 @@ pub fn email_accounts_remove(id: i64) -> AppResult<()> {
 pub struct TestConnectionParams {
     email: String,
     imap_host: String,
-    imap_port: i64,
+    /// Defaults to 993, the standard port for IMAP over TLS.
+    imap_port: Option<i64>,
     password: String,
 }
 
@@ -234,7 +235,7 @@ pub struct TestConnectionParams {
 pub async fn email_accounts_test_connection(params: TestConnectionParams) -> AppResult<bool> {
     crate::services::email::imap::test_imap_connection(
         &params.imap_host,
-        params.imap_port as u16,
+        params.imap_port.unwrap_or(993) as u16,
         &params.email,
         &params.password,
     )

@@ -46,3 +46,8 @@ futures-util = "0.3"
 async-io = "1"
 smol = "1"
 pdf-inspector = { git = "https://github.com/firecrawl/pdf-inspector", branch = "main" }
+tauri-plugin-log = "2.10.2"
+scrypt = "0.11"
+
+[target."cfg(windows)".dependencies]
+winreg = "0.55"

@@ -111,6 +111,14 @@ pub fn store_invoice_file(
     Ok(dest)
 }
 
+/// The file name part of a path, for both `/` and `\` separators.
+///
+/// `None` when the path has no usable name (ends in a separator or in `.`/`..`).
+pub fn base_name(path: &str) -> Option<&str> {
+    let name = path.rfind(['/', '\\']).map_or(path, |idx| &path[idx + 1..]);
+    (!name.is_empty() && name != "." && name != "..").then_some(name)
+}
+
 fn unix_millis() -> u128 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -132,6 +140,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn base_name_handles_both_separators() {
+        assert_eq!(base_name("/home/me/invoices/a.pdf"), Some("a.pdf"));
+        assert_eq!(base_name(r"C:\Users\me\invoices\a.pdf"), Some("a.pdf"));
+        assert_eq!(base_name("plain.pdf"), Some("plain.pdf"));
+        assert_eq!(base_name("/dir/.."), None);
+        assert_eq!(base_name("/dir/"), None);
     }
 
     #[test]

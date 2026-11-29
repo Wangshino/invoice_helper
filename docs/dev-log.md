@@ -252,3 +252,14 @@ node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt
 - 恢复后把发票记录里的文件路径改指向当前位置，所以换电脑或换用户账户恢复后也能预览。
 - 早期 Tauri 版的恢复是直接把选中的文件覆盖到数据库上，选到本应用导出的 ZIP 会把数据库毁掉；Electron 版导出的 ZIP 与现在的布局兼容，可以直接恢复。
 
+### 旧版数据导入
+
+`src-tauri/src/services/legacy_import.rs`，在应用启动、数据库初始化之后调用。
+
+- Electron 版的数据目录按应用名取名（macOS `~/Library/Application Support/invoice-helper`，Windows `%APPDATA%\invoice-helper`），Tauri 版按 bundle identifier（`com.invoice-helper`），两者互不可见。
+- 只在 Tauri 库里没有任何发票、报销单、邮箱账户，并且 Electron 数据存在时执行：先复制发票文件，再用在线备份接口把 Electron 数据库复制到暂存文件并升级到当前 schema，然后在一个事务里逐表写入。发票记录里的文件路径改指向新位置；`window_bounds` 这类 Electron 专用设置不导入。
+- 完成后在 `settings` 表写入 `legacy_import_done_v1`（JSON：时间、数量、来源目录），不再重复执行。目标库非空时只跳过、不写标记，这样以后清空数据仍然可以导入。
+- Electron 版的数据文件不做任何修改。
+
+**开发机注意**：本机的 Tauri 库里已有测试数据，所以启动时不会自动导入 Electron 版的那 10 张发票。想验证导入，需要先把 `~/Library/Application Support/com.invoice-helper` 移走。
+

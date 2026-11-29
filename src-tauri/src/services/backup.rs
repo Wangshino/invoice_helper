@@ -430,7 +430,7 @@ fn relink_invoice_files(conn: &Connection, invoices_dir: &Path) -> rusqlite::Res
 
     let mut relinked = 0usize;
     for (id, file_path) in rows {
-        let Some(name) = base_name(&file_path) else { continue };
+        let Some(name) = crate::services::invoice_files::base_name(&file_path) else { continue };
         let current = invoices_dir.join(name);
         if !current.is_file() {
             log::warn!("[restore] Invoice #{id}: file '{name}' is not part of the backup");
@@ -471,12 +471,6 @@ fn remove_old_safety_copies(app_data_dir: &Path, keep: &Path) -> AppResult<()> {
 
 fn file_name_of(path: &Path) -> String {
     path.file_name().map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned())
-}
-
-/// The file name part of a path, for both `/` and `\` separators.
-fn base_name(path: &str) -> Option<&str> {
-    let name = path.rfind(['/', '\\']).map_or(path, |idx| &path[idx + 1..]);
-    (!name.is_empty() && name != "." && name != "..").then_some(name)
 }
 
 fn fresh_dir(parent: &Path, prefix: &str) -> AppResult<PathBuf> {
@@ -864,14 +858,5 @@ mod tests {
         assert!(!root.child("evil.sh").exists());
         assert!(!root.path().join("evil2.sh").exists());
         assert!(!target.join("data").join("evil3.sh").exists());
-    }
-
-    #[test]
-    fn path_helpers_work_for_both_separators() {
-        assert_eq!(base_name("/home/me/invoices/a.pdf"), Some("a.pdf"));
-        assert_eq!(base_name(r"C:\Users\me\invoices\a.pdf"), Some("a.pdf"));
-        assert_eq!(base_name("plain.pdf"), Some("plain.pdf"));
-        assert_eq!(base_name("/dir/.."), None);
-        assert_eq!(base_name("/dir/"), None);
     }
 }

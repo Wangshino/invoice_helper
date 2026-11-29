@@ -92,6 +92,17 @@ pub fn run() {
                 .expect("Failed to get app data dir");
             services::db::init(&app_dir).expect("Failed to initialize database");
 
+            // First start after upgrading from the Electron build: bring the old data over.
+            match services::legacy_import::run(&app_dir) {
+                Ok(Some(imported)) => log::info!(
+                    "Imported {} invoices ({} files) from the Electron build",
+                    imported.invoice_count,
+                    imported.invoice_file_count
+                ),
+                Ok(None) => {}
+                Err(e) => log::error!("Importing Electron data failed, continuing with the current data: {e}"),
+            }
+
             #[cfg(debug_assertions)]
             {
                 let window = app.get_webview_window("main").unwrap();

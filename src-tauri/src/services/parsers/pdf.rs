@@ -79,13 +79,6 @@ struct BaiduTokenResponse {
     error_description: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct BaiduOcrResponse {
-    words_result: Option<serde_json::Value>,
-    error_code: Option<i64>,
-    error_msg: Option<String>,
-}
-
 struct CachedToken {
     token: String,
     expires_at: std::time::Instant,

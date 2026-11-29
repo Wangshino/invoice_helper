@@ -9,46 +9,6 @@ pub struct SendEmailOptions {
     custom_body: Option<String>,
 }
 
-fn query_invoice_by_id(conn: &rusqlite::Connection, id: i64) -> Result<Invoice, rusqlite::Error> {
-    conn.query_row(
-        "SELECT id, invoice_number, invoice_code, invoice_date, invoice_type,
-                seller_name, seller_tax_id, buyer_name, buyer_tax_id,
-                amount, tax_amount, total_amount, invoice_content,
-                file_path, file_type, file_name, source,
-                email_account_id, email_subject, status, reimbursement_id,
-                created_at, category
-         FROM invoices WHERE id = ?1",
-        rusqlite::params![id],
-        |row| {
-            Ok(Invoice {
-                id: row.get(0)?,
-                invoice_number: row.get(1)?,
-                invoice_code: row.get(2)?,
-                invoice_date: row.get(3)?,
-                invoice_type: row.get(4)?,
-                seller_name: row.get(5)?,
-                seller_tax_id: row.get(6)?,
-                buyer_name: row.get(7)?,
-                buyer_tax_id: row.get(8)?,
-                amount: row.get(9)?,
-                tax_amount: row.get(10)?,
-                total_amount: row.get(11)?,
-                invoice_content: row.get(12)?,
-                file_path: row.get(13)?,
-                file_type: row.get(14)?,
-                file_name: row.get(15)?,
-                source: row.get(16)?,
-                email_account_id: row.get(17)?,
-                email_subject: row.get(18)?,
-                status: row.get(19)?,
-                reimbursement_id: row.get(20)?,
-                created_at: row.get(21)?,
-                category: row.get(22)?,
-            })
-        },
-    )
-}
-
 fn load_invoices_for_reimbursement(
     conn: &rusqlite::Connection,
     reimbursement_id: i64,

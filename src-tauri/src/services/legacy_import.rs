@@ -28,13 +28,14 @@ pub const MARKER_KEY: &str = "legacy_import_done_v1";
 const LEGACY_DIR_NAME: &str = "invoice-helper";
 
 /// Tables that are copied, in an order that satisfies the foreign keys.
-const TABLES: [&str; 7] = [
+const TABLES: [&str; 8] = [
     "email_accounts",
     "reimbursements",
     "invoices",
     "reimbursement_invoices",
     "sent_emails",
     "sync_logs",
+    "operation_logs",
     "settings",
 ];
 
@@ -308,7 +309,9 @@ mod tests {
                       (11, '1002', 200.0, 'C:\\Users\\me\\AppData\\Roaming\\invoice-helper\\invoices\\b.pdf', 'pdf', 'manual', NULL, NULL);
              INSERT INTO reimbursement_invoices (reimbursement_id, invoice_id) VALUES (3, 10);
              INSERT INTO sync_logs (email_account_id, scanned, imported) VALUES (1, 5, 2);
-             INSERT INTO sent_emails (reimbursement_id, email_to, subject, body_html) VALUES (3, 'boss@example.com', '报销', '<p>x</p>');",
+             INSERT INTO sent_emails (reimbursement_id, email_to, subject, body_html) VALUES (3, 'boss@example.com', '报销', '<p>x</p>');
+             INSERT INTO operation_logs (id, action, target_type, target_id, detail, created_at)
+               VALUES (7, 'invoice_import', 'invoice', NULL, '{\"count\":1}', '2026-03-20 08:00:00');",
         )
         .unwrap();
         let invoices = dir.join("invoices");
@@ -337,6 +340,12 @@ mod tests {
         assert_eq!(scalar(&current, "SELECT COUNT(*) FROM reimbursement_invoices"), 1);
         assert_eq!(scalar(&current, "SELECT COUNT(*) FROM sync_logs"), 1);
         assert_eq!(scalar(&current, "SELECT COUNT(*) FROM sent_emails"), 1);
+        // The history of what was done in the old version comes along, timestamps included.
+        assert_eq!(scalar(&current, "SELECT COUNT(*) FROM operation_logs"), 1);
+        let logged_at: String = current
+            .query_row("SELECT created_at FROM operation_logs WHERE id = 7", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(logged_at, "2026-03-20 08:00:00");
 
         // File paths now point into the current data folder, for either separator style.
         let paths: Vec<String> = {

@@ -289,6 +289,35 @@ pub struct ImportFailed {
     pub error: String,
 }
 
+// ========== 邮件同步结果 ==========
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailSyncResult {
+    pub imported: Vec<Invoice>,
+    pub skipped: Vec<EmailSyncSkipped>,
+    pub failed: Vec<EmailSyncFailed>,
+    pub total_scanned: u32,
+    pub last_sync_uid: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailSyncSkipped {
+    pub file_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invoice_number: Option<String>,
+    /// `no_invoice_number`, `same_invoice_in_email` or `duplicate`.
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailSyncFailed {
+    pub file_name: String,
+    pub error: String,
+}
+
 // ========== 解析预览 ==========
 
 #[derive(Debug, Serialize)]

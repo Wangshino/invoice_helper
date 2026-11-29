@@ -231,3 +231,14 @@ node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt
 
 早期 Tauri 构建把邮箱密码明文写库；`crypto::decrypt_secret` 对这类值按明文读取，其余值必须解密成功。
 
+### 邮件同步
+
+`commands/email_accounts.rs` 的 `email_accounts_sync_emails` 按 Electron 版（`src/main/services/email-sync.ts` + `attachment-utils.ts`）重写：
+
+- 附件识别与内容校验在 `services/email/attachments.rs`：按文件名和媒体类型筛候选，按文件头确认真实类型，zip 解包，优先级 PDF → OFD → XML → ZIP，主题含关键词且无附件时从正文提取税务平台下载链接。
+- 每封邮件的处理：解析 → 必须有发票号、金额和销方 → 邮件内去重 → 数据库去重 → 以标准文件名存入 `<应用数据目录>/invoices/` → 记录来源、账户和邮件主题。
+- 手动导入与邮件导入共用 `services/invoice_files.rs` 的命名和存储规则，重名时加时间戳后缀，不覆盖已有文件。
+- 返回结构与前端 `EmailSyncResult` 一致。
+
+**尚未实测的部分**：IMAP 传输（登录、选文件夹、取邮件）。附件识别、MIME 解析、入库流程有单元测试和本地样本集成测试覆盖，但连接真实邮箱的整条链路需要用真实账户验证一次。
+

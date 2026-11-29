@@ -13,7 +13,7 @@ use rusqlite::OptionalExtension;
 ///   invoice_content, file_path, file_type, file_name,
 ///   source, email_account_id, email_subject,
 ///   status, reimbursement_id, created_at, category
-fn invoice_from_row(row: &rusqlite::Row) -> rusqlite::Result<Invoice> {
+pub(crate) fn invoice_from_row(row: &rusqlite::Row) -> rusqlite::Result<Invoice> {
     Ok(Invoice {
         id: row.get(0)?,
         invoice_number: row.get(1)?,
@@ -42,7 +42,7 @@ fn invoice_from_row(row: &rusqlite::Row) -> rusqlite::Result<Invoice> {
 }
 
 /// The canonical SELECT column list used by every query that returns invoices.
-const SELECT_COLUMNS: &str = r#"
+pub(crate) const SELECT_COLUMNS: &str = r#"
     id, invoice_number, invoice_code, invoice_date, invoice_type,
     seller_name, seller_tax_id, buyer_name, buyer_tax_id,
     amount, tax_amount, total_amount,
@@ -891,31 +891,13 @@ pub async fn invoices_import_and_parse(
         };
 
         // Parse the file.
-        let parsed = match file_type {
-            "pdf" => {
-                crate::services::parsers::pdf::parse_pdf(
-                    file_path,
-                    api_key.clone(),
-                    secret_key.clone(),
-                )
-                .await
-            }
-            "ofd" => {
-                let bytes =
-                    std::fs::read(file_path).map_err(|e| {
-                        AppError::Custom(format!("Failed to read file '{}': {}", file_path, e))
-                    })?;
-                crate::services::parsers::ofd::parse_ofd(&bytes)
-            }
-            "xml" => {
-                let bytes =
-                    std::fs::read(file_path).map_err(|e| {
-                        AppError::Custom(format!("Failed to read file '{}': {}", file_path, e))
-                    })?;
-                crate::services::parsers::xml::parse_xml(&bytes)
-            }
-            _ => unreachable!(),
-        };
+        let parsed = crate::services::parsers::parse_invoice_file(
+            file_path,
+            file_type,
+            api_key.clone(),
+            secret_key.clone(),
+        )
+        .await;
 
         let parsed = match parsed {
             Ok(p) => p,
@@ -950,22 +932,13 @@ pub async fn invoices_import_and_parse(
             }
         }
 
-        // Build destination file name.
-        let dest_file_name = if let Some(ref num) = parsed.invoice_number {
-            if !num.is_empty() {
-                format!("{}_{}", num, file_name)
-            } else {
-                file_name.clone()
-            }
-        } else {
-            file_name.clone()
-        };
-        let dest_path = invoices_dir.join(&dest_file_name);
-
-        // Copy file to storage (overwrite if exists).
-        std::fs::copy(file_path, &dest_path).map_err(|e| {
-            AppError::Custom(format!("Failed to copy file to invoices dir: {}", e))
-        })?;
+        // Store the file under the standard name, next to email-imported invoices.
+        let dest_file_name = crate::services::invoice_files::build_standard_file_name(&parsed, file_type);
+        let dest_path = crate::services::invoice_files::store_invoice_file(
+            &invoices_dir,
+            crate::services::invoice_files::FileSource::Path(std::path::Path::new(file_path)),
+            &dest_file_name,
+        )?;
 
         let stored_file_path = dest_path.to_string_lossy().to_string();
 
@@ -1079,26 +1052,14 @@ pub async fn invoices_parse_file(_app: tauri::AppHandle, file_path: String) -> A
         (None, None)
     };
 
-    let parsed = match file_type {
-        "pdf" => {
-            crate::services::parsers::pdf::parse_pdf(&file_path, api_key, secret_key).await
-        }
-        "ofd" => {
-            let bytes = std::fs::read(&file_path).map_err(|e| {
-                AppError::Custom(format!("Failed to read file '{}': {}", file_path, e))
-            })?;
-            crate::services::parsers::ofd::parse_ofd(&bytes)
-        }
-        "xml" => {
-            let bytes = std::fs::read(&file_path).map_err(|e| {
-                AppError::Custom(format!("Failed to read file '{}': {}", file_path, e))
-            })?;
-            crate::services::parsers::xml::parse_xml(&bytes)
-        }
-        _ => unreachable!(),
-    };
-
-    let parsed = parsed.map_err(|e| AppError::Custom(e))?;
+    let parsed = crate::services::parsers::parse_invoice_file(
+        &file_path,
+        file_type,
+        api_key,
+        secret_key,
+    )
+    .await
+    .map_err(AppError::Custom)?;
 
     Ok(ParsePreview {
         parsed,

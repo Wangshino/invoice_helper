@@ -1,17 +1,38 @@
 use async_imap::Client;
 use base64::Engine;
 use mailparse::{parse_mail, ParsedMail};
-use std::path::Path;
 
-/// Result of an email sync operation.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncResult {
-    pub imported: u32,
-    pub skipped: u32,
-    pub failed: u32,
+use crate::services::email::attachments;
+
+/// An attachment pulled out of a message, held in memory.
+#[derive(Debug, Clone)]
+pub struct RawAttachment {
+    /// Name from the `Content-Disposition` / `Content-Type` headers; may lack an extension.
+    pub filename: String,
+    /// Media type of the MIME part.
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+/// One message fetched during a sync.
+#[derive(Debug, Clone)]
+pub struct FetchedMessage {
+    pub uid: u32,
+    pub subject: String,
+    /// Decoded `text/html` body, if the message has one.
+    pub html_body: Option<String>,
+    /// Attachments worth inspecting (see [`attachments::is_invoice_candidate`]).
+    pub attachments: Vec<RawAttachment>,
+}
+
+/// Result of one IMAP pass.
+#[derive(Debug, Default)]
+pub struct ImapFetchResult {
+    pub messages: Vec<FetchedMessage>,
+    /// Messages whose body could not be read, as `(uid, error)`.
+    pub errors: Vec<(u32, String)>,
+    /// Highest UID that was processed.
     pub last_uid: u32,
-    pub downloaded_files: Vec<String>,
 }
 
 /// The concrete TLS stream type used throughout this module.
@@ -169,16 +190,17 @@ pub async fn list_imap_folders(
         mailboxes.len(),
         mailboxes
     );
+
     Ok(mailboxes)
 }
 
-/// Sync emails from an IMAP account.
+/// Fetch new messages from an IMAP account and extract what may carry invoices.
 ///
-/// Connects to the IMAP server, selects the given folder, fetches messages since
-/// `last_uid` (up to `limit`), downloads invoice-related attachments (.pdf, .ofd, .xml),
-/// saves them to `download_dir`, and returns sync statistics.
-///
-/// **Note:** This function does NOT parse the downloaded attachments. It only downloads them.
+/// Connects to the server, selects `folder`, reads the messages with a UID above
+/// `last_uid` (at most `limit`) and returns them together with their candidate
+/// attachments and HTML body. Nothing is written to disk: parsing and storage are
+/// the caller's job, so that every downloaded attachment goes through the same
+/// validation and de-duplication.
 pub async fn sync_emails(
     host: &str,
     port: u16,
@@ -187,8 +209,7 @@ pub async fn sync_emails(
     folder: &str,
     limit: u32,
     last_uid: Option<u32>,
-    download_dir: &str,
-) -> Result<SyncResult, String> {
+) -> Result<ImapFetchResult, String> {
     log::info!(
         "[IMAP] Sync: {}@{}:{}, folder=\"{}\", lastUid={:?}, limit={}",
         user,
@@ -199,23 +220,16 @@ pub async fn sync_emails(
         limit
     );
 
-    // Ensure download directory exists (use std::fs since this is a quick op)
-    std::fs::create_dir_all(download_dir)
-        .map_err(|e| format!("Failed to create download dir '{}': {}", download_dir, e))?;
-
     let host = host.to_string();
     let user = user.to_string();
     let password = password.to_string();
     let folder = folder.to_string();
-    let download_dir = download_dir.to_string();
 
-    let result = tokio::task::spawn_blocking(move || {
-        sync_emails_blocking(host, port, user, password, folder, limit, last_uid, download_dir)
+    tokio::task::spawn_blocking(move || {
+        sync_emails_blocking(host, port, user, password, folder, limit, last_uid)
     })
     .await
-    .map_err(|e| format!("Task join error: {}", e))??;
-
-    Ok(result)
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 /// Synchronous (blocking) implementation of the email sync logic.
@@ -231,8 +245,7 @@ fn sync_emails_blocking(
     folder: String,
     limit: u32,
     last_uid: Option<u32>,
-    download_dir: String,
-) -> Result<SyncResult, String> {
+) -> Result<ImapFetchResult, String> {
     let mut session = login_blocking(host, port, user, password)?;
 
     // Select the folder
@@ -251,7 +264,7 @@ fn sync_emails_blocking(
     };
     log::info!("[IMAP] Fetching UID range: {}", uid_set);
 
-    // Step 1: Fetch message UIDs and envelopes
+    // Step 1: Fetch message UIDs
     let fetch_stream = smol::block_on(session.fetch(&uid_set, "UID ENVELOPE"))
         .map_err(|e| format!("Failed to fetch messages: {}", e))?;
 
@@ -266,212 +279,184 @@ fn sync_emails_blocking(
             futures_util::future::ready(())
         })
         .await;
-        // Sort by UID ascending
+        // Oldest first, capped at the per-sync limit
         uids.sort();
-        // Apply limit
         uids.truncate(limit as usize);
         uids
     });
 
     log::info!("[IMAP] {} messages to process", message_uids.len());
 
-    let mut imported: u32 = 0;
-    let mut skipped: u32 = 0;
-    let mut failed: u32 = 0;
-    let mut last_uid: u32 = last_uid.unwrap_or(0);
-    let mut downloaded_files: Vec<String> = Vec::new();
+    let mut result = ImapFetchResult {
+        last_uid: last_uid.unwrap_or(0),
+        ..Default::default()
+    };
 
-    // Step 2: For each message, fetch the full body and extract attachments
+    // Step 2: Fetch each message in full. A message that cannot be read is
+    // reported and skipped rather than aborting the whole sync.
     for uid in &message_uids {
-        let uid_str = uid.to_string();
-        log::info!("[IMAP] Processing message uid={}", uid);
-
-        // Fetch the full RFC 822 message
-        let fetch_body = smol::block_on(session.fetch(&uid_str, "BODY[]"))
-            .map_err(|e| format!("Failed to fetch body for uid={}: {}", uid, e))?;
-
-        let body_data: Vec<Vec<u8>> = smol::block_on(async {
-            let mut bodies = Vec::new();
-            futures_util::StreamExt::for_each(fetch_body, |result| {
-                if let Ok(fetch) = result {
-                    if let Some(body) = fetch.body() {
-                        bodies.push(body.to_vec());
-                    }
-                }
-                futures_util::future::ready(())
-            })
-            .await;
-            bodies
-        });
-
-        if body_data.is_empty() || body_data[0].is_empty() {
-            log::warn!("[IMAP] Empty or missing body for uid={}", uid);
-            skipped += 1;
-            last_uid = *uid;
-            continue;
-        }
-
-        let raw_body = &body_data[0];
-
-        // Parse MIME and extract invoice attachments
-        let parsed = match parse_mail(raw_body) {
-            Ok(p) => p,
+        log::info!("[IMAP] Fetching message uid={}", uid);
+        match fetch_message(&mut session, *uid) {
+            Ok(message) => {
+                result.messages.push(message);
+                result.last_uid = *uid;
+            }
             Err(e) => {
-                log::error!("[IMAP] Failed to parse MIME for uid={}: {}", uid, e);
-                failed += 1;
-                last_uid = *uid;
-                continue;
-            }
-        };
-
-        let attachments = find_invoice_attachments(&parsed, uid);
-        if attachments.is_empty() {
-            log::info!("[IMAP] No invoice attachments for uid={}, skipping", uid);
-            skipped += 1;
-            last_uid = *uid;
-            continue;
-        }
-
-        log::info!(
-            "[IMAP] Found {} invoice attachment(s) for uid={}",
-            attachments.len(),
-            uid
-        );
-
-        // Save each attachment to disk
-        for att in &attachments {
-            let safe_name = sanitize_filename(&att.filename);
-            let file_path = Path::new(&download_dir).join(format!("{}_{}", uid, safe_name));
-
-            match std::fs::write(&file_path, &att.data) {
-                Ok(_) => {
-                    let path_str = file_path.to_str().unwrap_or("unknown").to_string();
-                    log::info!("[IMAP] Saved attachment: {} ({} bytes)", path_str, att.data.len());
-                    downloaded_files.push(path_str);
-                    imported += 1;
-                }
-                Err(e) => {
-                    log::error!("[IMAP] Failed to save '{}': {}", att.filename, e);
-                    failed += 1;
-                }
+                log::error!("[IMAP] Failed to read message uid={}: {}", uid, e);
+                result.errors.push((*uid, e));
             }
         }
-
-        last_uid = *uid;
     }
 
     smol::block_on(session.logout()).ok();
 
-    let result = SyncResult {
-        imported,
-        skipped,
-        failed,
-        last_uid,
-        downloaded_files,
-    };
-
     log::info!(
-        "[IMAP] Sync complete: imported={}, skipped={}, failed={}, lastUid={}",
-        result.imported,
-        result.skipped,
-        result.failed,
-        result.last_uid,
+        "[IMAP] Fetch complete: {} messages, {} unreadable, lastUid={}",
+        result.messages.len(),
+        result.errors.len(),
+        result.last_uid
     );
 
     Ok(result)
 }
 
-// ============================================================
-// Attachment extraction
-// ============================================================
+/// Download the full RFC 822 body of one message and split it up.
+fn fetch_message(session: &mut ImapSession, uid: u32) -> Result<FetchedMessage, String> {
+    let fetch_body = smol::block_on(session.fetch(&uid.to_string(), "BODY[]"))
+        .map_err(|e| format!("Failed to fetch body: {}", e))?;
 
-/// A parsed attachment with filename and data.
-struct AttachmentEntry {
-    filename: String,
-    data: Vec<u8>,
-}
+    let body: Vec<u8> = smol::block_on(async {
+        let mut bodies = Vec::new();
+        futures_util::StreamExt::for_each(fetch_body, |result| {
+            if let Ok(fetch) = result {
+                if let Some(body) = fetch.body() {
+                    bodies.push(body.to_vec());
+                }
+            }
+            futures_util::future::ready(())
+        })
+        .await;
+        bodies.into_iter().next().unwrap_or_default()
+    });
 
-/// Check if a filename has an invoice-related extension.
-fn is_invoice_extension(filename: &str) -> bool {
-    match filename.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
-        "pdf" | "ofd" | "xml" => true,
-        _ => false,
+    if body.is_empty() {
+        return Err("Empty or missing body".to_string());
     }
+    parse_message(uid, &body)
 }
 
-/// Recursively find all invoice attachments in a parsed MIME message.
-fn find_invoice_attachments(parsed: &ParsedMail<'_>, uid: &u32) -> Vec<AttachmentEntry> {
-    let mut results = Vec::new();
+// ============================================================
+// MIME parsing
+// ============================================================
 
-    if parsed.subparts.is_empty() {
-        // Leaf part: check if it's an attachment with an invoice extension
-        let content_type = parsed
-            .headers
-            .iter()
-            .find(|h| h.get_key().eq_ignore_ascii_case("content-type"));
+/// Split a raw RFC 822 message into its subject, HTML body and candidate attachments.
+pub fn parse_message(uid: u32, raw: &[u8]) -> Result<FetchedMessage, String> {
+    let mail = parse_mail(raw).map_err(|e| format!("Failed to parse MIME: {}", e))?;
 
-        let content_disposition = parsed
-            .headers
-            .iter()
-            .find(|h| h.get_key().eq_ignore_ascii_case("content-disposition"));
+    let subject = header_value(&mail, "subject")
+        .map(|value| decode_rfc2047(&value))
+        .unwrap_or_default();
 
-        let filename = extract_filename(content_disposition, content_type);
-        if filename.is_empty() {
-            return results;
+    let mut candidate_attachments = Vec::new();
+    collect_attachments(&mail, &mut candidate_attachments);
+
+    Ok(FetchedMessage {
+        uid,
+        subject,
+        html_body: find_html_body(&mail),
+        attachments: candidate_attachments,
+    })
+}
+
+fn header_value<'m>(part: &ParsedMail<'m>, name: &str) -> Option<String> {
+    part.headers
+        .iter()
+        .find(|h| h.get_key().eq_ignore_ascii_case(name))
+        .map(|h| h.get_value())
+}
+
+fn is_attachment_disposition(part: &ParsedMail<'_>) -> bool {
+    part.headers.iter().any(|h| {
+        h.get_key().eq_ignore_ascii_case("content-disposition")
+            && h.get_value().to_lowercase().contains("attachment")
+    })
+}
+
+/// Collect the leaf parts of `part` that may carry an invoice.
+fn collect_attachments(part: &ParsedMail<'_>, out: &mut Vec<RawAttachment>) {
+    if !part.subparts.is_empty() {
+        for subpart in &part.subparts {
+            collect_attachments(subpart, out);
         }
+        return;
+    }
 
-        // Determine if this part is an attachment (vs inline text body)
-        let is_attachment = content_disposition
-            .map(|cd| cd.get_value().to_lowercase().contains("attachment"))
-            .unwrap_or(false);
+    let content_type_header = part
+        .headers
+        .iter()
+        .find(|h| h.get_key().eq_ignore_ascii_case("content-type"));
+    let content_disposition = part
+        .headers
+        .iter()
+        .find(|h| h.get_key().eq_ignore_ascii_case("content-disposition"));
+    let filename = extract_filename(content_disposition, content_type_header);
+    let content_type = part.ctype.mimetype.clone();
 
-        let content_type_val = content_type
-            .map(|ct| ct.get_value().to_lowercase())
-            .unwrap_or_default();
+    if !attachments::is_invoice_candidate(&filename, &content_type) {
+        return;
+    }
+    // The text body passes the candidate test on its type alone; it is only worth
+    // inspecting when it is explicitly attached or carries a file name.
+    if filename.is_empty() && !is_attachment_disposition(part) && content_type.starts_with("text/") {
+        return;
+    }
 
-        let is_inline_text = content_type_val.starts_with("text/plain")
-            || content_type_val.starts_with("text/html")
-            || content_type_val.starts_with("multipart/");
-
-        // Consider it an attachment if explicitly marked, or if it has a name
-        // but is not a common inline text type
-        if !is_attachment && is_inline_text {
-            return results;
+    let data = match part.get_body_raw() {
+        Ok(data) if !data.is_empty() => data,
+        Ok(_) => {
+            log::warn!("[attachments] Attachment '{}' has an empty body", filename);
+            return;
         }
-
-        if !is_invoice_extension(&filename) {
-            return results;
+        Err(e) => {
+            log::error!("[attachments] Failed to read attachment '{}': {}", filename, e);
+            return;
         }
+    };
+    if data.len() > attachments::MAX_INVOICE_FILE_SIZE {
+        log::warn!(
+            "[attachments] Skipping attachment '{}': {} bytes exceeds the limit",
+            filename,
+            data.len()
+        );
+        return;
+    }
 
-        match parsed.get_body_raw() {
-            Ok(data) if !data.is_empty() => {
-                results.push(AttachmentEntry { filename, data });
-            }
-            Ok(_) => {
-                log::warn!(
-                    "[IMAP] Attachment '{}' for uid={} has empty body",
-                    filename,
-                    uid
-                );
-            }
-            Err(e) => {
-                log::error!(
-                    "[IMAP] Failed to get body for '{}' uid={}: {}",
-                    filename,
-                    uid,
-                    e
-                );
-            }
-        }
+    let filename = if filename.is_empty() {
+        format!("attachment-{}", out.len() + 1)
     } else {
-        // Non-leaf: recurse into sub-parts
-        for subpart in &parsed.subparts {
-            results.extend(find_invoice_attachments(subpart, uid));
-        }
-    }
-
-    results
+        filename
+    };
+    out.push(RawAttachment {
+        filename,
+        content_type,
+        data,
+    });
 }
+
+/// Decoded `text/html` body of the message, ignoring HTML files sent as attachments.
+fn find_html_body(part: &ParsedMail<'_>) -> Option<String> {
+    if !part.subparts.is_empty() {
+        return part.subparts.iter().find_map(find_html_body);
+    }
+    if part.ctype.mimetype != "text/html" || is_attachment_disposition(part) {
+        return None;
+    }
+    part.get_body().ok()
+}
+
+// ============================================================
+// Header decoding
+// ============================================================
 
 /// Extract the filename from Content-Disposition (preferred) or Content-Type (fallback).
 fn extract_filename(
@@ -498,27 +483,65 @@ fn extract_filename(
 /// Parse a parameter value from a header value string.
 ///
 /// For example, extract `"invoice.pdf"` from
-/// `attachment; filename="invoice.pdf"; size=1234`.
+/// `attachment; filename="invoice.pdf"; size=1234`. Both the RFC 2047 form
+/// (`filename="=?UTF-8?B?…?="`) and the RFC 5987 form (`filename*=UTF-8''…`) are decoded.
 fn parse_param_value(header_val: &str, param_name: &str) -> Option<String> {
     let lower_param = param_name.to_lowercase();
+    let extended_param = format!("{lower_param}*");
+
     for part in header_val.split(';') {
         let part = part.trim();
-        if let Some(eq_pos) = part.find('=') {
-            let key = part[..eq_pos].trim().to_lowercase();
-            if key == lower_param {
-                let value = part[eq_pos + 1..].trim();
-                let value = value
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .unwrap_or(value);
-                let decoded = decode_rfc2047(value);
-                if !decoded.is_empty() {
-                    return Some(decoded);
-                }
-            }
+        let Some(eq_pos) = part.find('=') else { continue };
+        let key = part[..eq_pos].trim().to_lowercase();
+        let value = part[eq_pos + 1..].trim();
+
+        let decoded = if key == lower_param {
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            decode_rfc2047(value)
+        } else if key == extended_param {
+            decode_extended_value(value)
+        } else {
+            continue;
+        };
+
+        if !decoded.is_empty() {
+            return Some(decoded);
         }
     }
     None
+}
+
+/// Decode an RFC 5987 parameter value such as `UTF-8''%E5%8F%91.pdf`.
+fn decode_extended_value(value: &str) -> String {
+    let encoded = value.splitn(3, '\'').nth(2).unwrap_or("");
+    let raw = encoded.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex_pair = (raw.get(i + 1).and_then(|b| hex_digit(*b)), raw.get(i + 2).and_then(|b| hex_digit(*b)));
+        if raw[i] == b'%' {
+            if let (Some(high), Some(low)) = hex_pair {
+                bytes.push(high << 4 | low);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Decode RFC 2047 encoded words (=?charset?encoding?text?=).
@@ -605,30 +628,153 @@ fn decode_quoted_printable(input: &str) -> String {
     String::from_utf8_lossy(&result).to_string()
 }
 
-/// Sanitize a filename to be safe for filesystem storage.
-fn sanitize_filename(filename: &str) -> String {
-    let filename = filename.trim();
-    if filename.is_empty() {
-        return "unnamed_attachment".to_string();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRLF: &str = "\r\n";
+
+    /// A mixed mail: HTML body, a PDF attachment, a PDF mislabelled as text/plain
+    /// by the server (as QQ Mail does), an inline image and an empty PDF.
+    fn sample_message() -> Vec<u8> {
+        [
+            "From: sender@example.com",
+            "To: me@example.com",
+            "Subject: =?UTF-8?B?5oKo55qE5Y+R56Wo?=",
+            "MIME-Version: 1.0",
+            "Content-Type: multipart/mixed; boundary=\"BOUND\"",
+            "",
+            "--BOUND",
+            "Content-Type: text/html; charset=utf-8",
+            "",
+            "<p><a href=\"https://dppt.example.gov.cn/e/exportDzfpwjEwm?Wjgs=PDF&amp;Fphm=1\">下载</a></p>",
+            "--BOUND",
+            "Content-Type: application/pdf; name=\"fp.pdf\"",
+            "Content-Disposition: attachment; filename=\"fp.pdf\"",
+            "Content-Transfer-Encoding: base64",
+            "",
+            "JVBERi0xLjQK",
+            "--BOUND",
+            "Content-Type: text/plain; name=\"qqsays.txt\"",
+            "Content-Disposition: inline; filename=\"qqsays.txt\"",
+            "Content-Transfer-Encoding: base64",
+            "",
+            "JVBERi0xLjcgeHg=",
+            "--BOUND",
+            "Content-Type: image/png",
+            "Content-Disposition: inline; filename=\"logo.png\"",
+            "Content-Transfer-Encoding: base64",
+            "",
+            "iVBORw0KGgo=",
+            "--BOUND",
+            "Content-Type: application/pdf; name=\"empty.pdf\"",
+            "Content-Disposition: attachment; filename=\"empty.pdf\"",
+            "",
+            "--BOUND--",
+            "",
+        ]
+        .join(CRLF)
+        .into_bytes()
     }
 
-    let safe: String = filename
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | '\0' => '_',
-            c => c,
-        })
-        .collect();
+    #[test]
+    fn message_is_split_into_subject_body_and_candidate_attachments() {
+        let message = parse_message(42, &sample_message()).expect("message should parse");
 
-    if safe.len() > 200 {
-        if let Some(dot_pos) = safe.rfind('.') {
-            let ext = &safe[dot_pos..];
-            let name = &safe[..200 - ext.len()];
-            format!("{}{}", name, ext)
-        } else {
-            safe[..200].to_string()
-        }
-    } else {
-        safe
+        assert_eq!(message.uid, 42);
+        assert_eq!(message.subject, "您的发票");
+        assert!(message.html_body.as_deref().unwrap_or("").contains("exportDzfpwjEwm"));
+
+        let names: Vec<&str> = message.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names, vec!["fp.pdf", "qqsays.txt"], "images and empty parts are dropped");
+        assert!(message.attachments[0].data.starts_with(b"%PDF-1.4"));
+        assert!(message.attachments[1].data.starts_with(b"%PDF-1.7"));
+        assert_eq!(message.attachments[1].content_type, "text/plain");
+    }
+
+    #[test]
+    fn html_only_message_has_a_body_but_no_attachments() {
+        let raw = [
+            "Subject: no attachment",
+            "Content-Type: text/html; charset=utf-8",
+            "",
+            "<p>hello</p>",
+        ]
+        .join(CRLF);
+
+        let message = parse_message(1, raw.as_bytes()).unwrap();
+        assert_eq!(message.subject, "no attachment");
+        assert!(message.html_body.as_deref().unwrap_or("").contains("hello"));
+        assert!(message.attachments.is_empty());
+    }
+
+    #[test]
+    fn plain_text_body_is_not_an_attachment() {
+        let raw = ["Subject: hi", "Content-Type: text/plain; charset=utf-8", "", "just text"].join(CRLF);
+        let message = parse_message(1, raw.as_bytes()).unwrap();
+        assert!(message.attachments.is_empty());
+        assert!(message.html_body.is_none());
+    }
+
+    #[test]
+    fn unnamed_binary_parts_get_a_generated_name() {
+        let raw = [
+            "Subject: unnamed",
+            "Content-Type: application/pdf",
+            "Content-Transfer-Encoding: base64",
+            "",
+            "PD94bWwgdmVyc2lvbj0iMS4wIj8+PEVJbnZvaWNlLz4=",
+        ]
+        .join(CRLF);
+        let message = parse_message(7, raw.as_bytes()).unwrap();
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].filename, "attachment-1");
+        assert!(message.attachments[0].data.starts_with(b"<?xml"));
+    }
+
+    #[test]
+    fn truncated_or_garbage_input_does_not_panic() {
+        // The MIME parser is lenient; all that matters is that odd input never panics.
+        let _ = parse_message(1, b"");
+        let _ = parse_message(
+            1,
+            b"Subject: broken\r\nContent-Type: multipart/mixed; boundary=\"X\"\r\n\r\nnothing",
+        );
+        let _ = parse_message(1, "收件人: =?UTF-8?B????=\r\n\r\n".as_bytes());
+    }
+
+    /// A single header parsed from a minimal message.
+    fn header(raw: &[u8]) -> mailparse::MailHeader<'_> {
+        let mail = parse_mail(raw).expect("header should parse");
+        mail.headers.into_iter().next().expect("one header")
+    }
+
+    #[test]
+    fn encoded_file_names_are_decoded() {
+        // RFC 2047 encoded word inside a quoted parameter.
+        let encoded_word = header(
+            b"Content-Disposition: attachment; filename=\"=?UTF-8?B?5Y+R56WoLnBkZg==?=\"\r\n\r\n",
+        );
+        assert_eq!(extract_filename(Some(&encoded_word), None), "发票.pdf");
+
+        // RFC 5987 extended parameter.
+        let extended = header(
+            b"Content-Disposition: attachment; filename*=UTF-8''%E5%8F%91%E7%A5%A8.pdf\r\n\r\n",
+        );
+        assert_eq!(extract_filename(Some(&extended), None), "发票.pdf");
+
+        // Plain names are returned as they are.
+        let plain = header(b"Content-Disposition: attachment; filename=invoice.PDF; size=1\r\n\r\n");
+        assert_eq!(extract_filename(Some(&plain), None), "invoice.PDF");
+    }
+
+    #[test]
+    fn file_name_prefers_content_disposition_over_content_type() {
+        let disposition = header(b"Content-Disposition: attachment; filename=\"real.pdf\"\r\n\r\n");
+        let content_type = header(b"Content-Type: application/pdf; name=\"other.pdf\"\r\n\r\n");
+        assert_eq!(extract_filename(Some(&disposition), Some(&content_type)), "real.pdf");
+
+        let missing = header(b"Content-Disposition: attachment\r\n\r\n");
+        assert_eq!(extract_filename(Some(&missing), Some(&content_type)), "other.pdf");
     }
 }

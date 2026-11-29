@@ -5,18 +5,10 @@ use crate::services::db;
 #[tauri::command]
 pub fn matching_find_best_combinations(
     target_amount: f64,
-    invoice_ids: Vec<i64>,
 ) -> AppResult<Vec<MatchingResult>> {
     db::with_conn(|conn| {
-        if invoice_ids.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Fetch unreimbursed invoices with the given ids
-        let placeholders: Vec<String> = invoice_ids.iter().map(|_| "?".to_string()).collect();
-        let in_clause = placeholders.join(",");
-
-        let query = format!(
+        // Fetch all unreimbursed invoices (matching Electron behavior)
+        let mut stmt = conn.prepare(
             "SELECT id, invoice_number, invoice_code, invoice_date, invoice_type,
                     seller_name, seller_tax_id, buyer_name, buyer_tax_id,
                     amount, tax_amount, total_amount, invoice_content,
@@ -24,21 +16,12 @@ pub fn matching_find_best_combinations(
                     email_account_id, email_subject, status, reimbursement_id,
                     created_at, category
              FROM invoices
-             WHERE id IN ({}) AND status = 'unreimbursed'
+             WHERE status = 'unreimbursed'
              ORDER BY total_amount DESC",
-            in_clause
-        );
+        )?;
 
-        let params: Vec<Box<dyn rusqlite::types::ToSql>> = invoice_ids
-            .iter()
-            .map(|id| Box::new(*id) as Box<dyn rusqlite::types::ToSql>)
-            .collect();
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params.iter().map(|p| p.as_ref()).collect();
-
-        let mut stmt = conn.prepare(&query)?;
         let invoices: Vec<Invoice> = stmt
-            .query_map(param_refs.as_slice(), |row| {
+            .query_map([], |row| {
                 Ok(Invoice {
                     id: row.get(0)?,
                     invoice_number: row.get(1)?,

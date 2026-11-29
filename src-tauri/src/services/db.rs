@@ -36,6 +36,22 @@ where
     f(conn)
 }
 
+/// Insert an operation log entry. Best-effort — errors are logged but not propagated.
+pub fn log_operation(
+    conn: &Connection,
+    action: &str,
+    target_type: Option<&str>,
+    target_id: Option<i64>,
+    detail: Option<&str>,
+) {
+    if let Err(e) = conn.execute(
+        "INSERT INTO operation_logs (action, target_type, target_id, detail) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![action, target_type, target_id, detail],
+    ) {
+        log::warn!("Failed to log operation '{}': {}", action, e);
+    }
+}
+
 fn run_migrations(conn: &Connection) -> Result<(), crate::errors::AppError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_version (

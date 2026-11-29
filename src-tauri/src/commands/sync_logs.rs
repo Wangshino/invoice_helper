@@ -3,16 +3,23 @@ use crate::models::SyncLog;
 use crate::services::db;
 
 #[tauri::command]
-pub fn sync_logs_get_all() -> AppResult<Vec<SyncLog>> {
+pub fn sync_logs_get_all(account_id: Option<i64>) -> AppResult<Vec<SyncLog>> {
     db::with_conn(|conn| {
-        let mut stmt = conn.prepare(
+        let sql = if account_id.is_some() {
             "SELECT id, email_account_id, scanned, imported, skipped, failed, full_log, synced_at
              FROM sync_logs
-             ORDER BY synced_at DESC",
-        )?;
+             WHERE email_account_id = ?1
+             ORDER BY synced_at DESC"
+        } else {
+            "SELECT id, email_account_id, scanned, imported, skipped, failed, full_log, synced_at
+             FROM sync_logs
+             ORDER BY synced_at DESC"
+        };
 
-        let logs = stmt
-            .query_map([], |row| {
+        let mut stmt = conn.prepare(sql)?;
+
+        let logs = if let Some(aid) = account_id {
+            stmt.query_map(rusqlite::params![aid], |row| {
                 Ok(SyncLog {
                     id: row.get(0)?,
                     email_account_id: row.get(1)?,
@@ -24,7 +31,22 @@ pub fn sync_logs_get_all() -> AppResult<Vec<SyncLog>> {
                     synced_at: row.get(7)?,
                 })
             })?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], |row| {
+                Ok(SyncLog {
+                    id: row.get(0)?,
+                    email_account_id: row.get(1)?,
+                    scanned: row.get(2)?,
+                    imported: row.get(3)?,
+                    skipped: row.get(4)?,
+                    failed: row.get(5)?,
+                    full_log: row.get(6)?,
+                    synced_at: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
 
         Ok(logs)
     })

@@ -2,6 +2,13 @@ use crate::errors::{AppError, AppResult};
 use crate::models::*;
 use crate::services::db;
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendEmailOptions {
+    custom_subject: Option<String>,
+    custom_body: Option<String>,
+}
+
 fn query_invoice_by_id(conn: &rusqlite::Connection, id: i64) -> Result<Invoice, rusqlite::Error> {
     conn.query_row(
         "SELECT id, invoice_number, invoice_code, invoice_date, invoice_type,
@@ -280,6 +287,9 @@ pub fn reimbursements_create(params: CreateReimbursementParams) -> AppResult<Rei
         let invoices = load_invoices_for_reimbursement(conn, id)?;
         reimbursement.invoices = Some(invoices);
 
+        let detail = serde_json::json!({ "title": params.title }).to_string();
+        crate::services::db::log_operation(conn, "reimbursement_create", Some("reimbursement"), Some(id), Some(&detail));
+
         Ok(reimbursement)
     })
 }
@@ -428,8 +438,184 @@ pub fn reimbursements_remove(id: i64) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub async fn reimbursements_send_email(_app: tauri::AppHandle, _id: i64) -> AppResult<()> {
-    // TODO: Implement actual email sending logic
+pub async fn reimbursements_send_email(
+    app: tauri::AppHandle,
+    id: i64,
+    email_to: Option<String>,
+    options: Option<SendEmailOptions>,
+) -> AppResult<()> {
+    // 1. Load reimbursement and its invoices
+    let reimbursement = db::with_conn(|conn| {
+        conn.query_row(
+            "SELECT id, title, reason, target_amount, actual_amount, date, status,
+                    email_to, email_sent_at, created_at, updated_at
+             FROM reimbursements WHERE id = ?1",
+            rusqlite::params![id],
+            row_to_reimbursement,
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                AppError::NotFound(format!("Reimbursement with id {} not found", id))
+            }
+            other => AppError::Db(other),
+        })
+    })?;
+
+    let invoices =
+        db::with_conn(|conn| load_invoices_for_reimbursement(conn, id).map_err(AppError::Db))?;
+
+    // 2. Determine email_to: prefer the provided parameter, fall back to reimbursement.email_to
+    let email_to = email_to.unwrap_or_else(|| reimbursement.email_to.clone().unwrap_or_default());
+    let (smtp_host, smtp_port, email, encrypted_password) = db::with_conn(|conn| {
+        // Try to find the account whose email matches email_to
+        let result = conn.query_row(
+            "SELECT smtp_host, smtp_port, email, password FROM email_accounts WHERE email = ?1 LIMIT 1",
+            rusqlite::params![email_to],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            )),
+        );
+        match result {
+            Ok(account) => Ok(account),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                // Fall back to first account
+                conn.query_row(
+                    "SELECT smtp_host, smtp_port, email, password FROM email_accounts LIMIT 1",
+                    [],
+                    |row| Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    )),
+                )
+                .map_err(AppError::Db)
+            }
+            Err(e) => Err(AppError::Db(e)),
+        }
+    }).map_err(|e| AppError::Custom(format!("No email account configured: {}", e)))?;
+
+    // 3. Decrypt the email account password
+    let password = crate::services::crypto::decrypt(&encrypted_password)
+        .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
+
+    // 4. Load email template from settings, or use defaults (or custom overrides from options)
+    let (subject_template, body_template) = db::with_conn(|conn| {
+        let subject: Result<String, rusqlite::Error> = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'email_template_subject'",
+            rusqlite::params![],
+            |row| row.get(0),
+        );
+        let subject = subject.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_subject());
+        let body: Result<String, rusqlite::Error> = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'email_template_body'",
+            rusqlite::params![],
+            |row| row.get(0),
+        );
+        let body = body.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_body());
+        Ok::<_, AppError>((subject, body))
+    })?;
+
+    // Use custom subject/body from options if provided
+    let subject_template = options.as_ref().and_then(|o| o.custom_subject.clone()).unwrap_or(subject_template);
+    let body_template = options.as_ref().and_then(|o| o.custom_body.clone()).unwrap_or(body_template);
+
+    // 5. Build invoice JSON for template rendering and collect file paths
+    let invoice_count = invoices.len();
+    let attachment_paths: Vec<String> = invoices.iter().map(|inv| inv.file_path.clone()).collect();
+    let invoices_json: Vec<serde_json::Value> = invoices
+        .iter()
+        .map(|inv| {
+            serde_json::json!({
+                "invoiceNumber": inv.invoice_number.as_deref().unwrap_or("-"),
+                "sellerName": inv.seller_name.as_deref().unwrap_or("-"),
+                "totalAmount": inv.total_amount.map(|a| format!("{:.2}", a)),
+                "invoiceDate": inv.invoice_date.as_deref().unwrap_or("-"),
+            })
+        })
+        .collect();
+
+    let invoice_table_html = crate::services::email::smtp::render_invoice_table(&invoices_json);
+
+    // 6. Render subject and body
+    let target_amount_str = format!("{:.2}", reimbursement.target_amount);
+    let actual_amount_str = reimbursement
+        .actual_amount
+        .map(|a| format!("{:.2}", a))
+        .unwrap_or_else(|| "-".to_string());
+
+    let subject = crate::services::email::smtp::render_email_template(
+        &subject_template,
+        &reimbursement.title,
+        &reimbursement.reason,
+        &reimbursement.date,
+        &target_amount_str,
+        &actual_amount_str,
+        invoice_count,
+        &invoice_table_html,
+    );
+    let body_html = crate::services::email::smtp::render_email_template(
+        &body_template,
+        &reimbursement.title,
+        &reimbursement.reason,
+        &reimbursement.date,
+        &target_amount_str,
+        &actual_amount_str,
+        invoice_count,
+        &invoice_table_html,
+    );
+
+    // 7. Send via SMTP (spawn_blocking because lettre's async transport is runtime-independent)
+    let attachment_count = attachment_paths.len() as i64;
+    let smtp_port = smtp_port as u16;
+
+    // Keep copies for DB update after the closure moves the originals
+    let db_email_to = email_to.clone();
+    let db_subject = subject.clone();
+    let db_body_html = body_html.clone();
+
+    tokio::task::spawn_blocking(move || {
+        // Use a dedicated tokio runtime for the async SMTP call
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| format!("Failed to create runtime: {}", e))?;
+        rt.block_on(crate::services::email::smtp::send_email(
+            &smtp_host,
+            smtp_port,
+            &email,
+            &password,
+            &email_to,
+            &subject,
+            &body_html,
+            &attachment_paths,
+        ))
+    })
+    .await
+    .map_err(|e| AppError::Custom(format!("Email task failed: {}", e)))?
+    .map_err(|e| AppError::Custom(e))?;
+
+    // 8. Update reimbursement status and record sent_email
+    db::with_conn(|conn| {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        conn.execute(
+            "UPDATE reimbursements SET status = 'sent', email_to = ?1, email_sent_at = ?2, updated_at = ?3 WHERE id = ?4",
+            rusqlite::params![db_email_to, now, now, id],
+        )?;
+
+        conn.execute(
+            "INSERT INTO sent_emails (reimbursement_id, email_to, subject, body_html, attachment_count, sent_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, db_email_to, db_subject, db_body_html, attachment_count, now],
+        )?;
+
+        let detail = serde_json::json!({ "emailTo": db_email_to, "title": reimbursement.title }).to_string();
+        crate::services::db::log_operation(conn, "reimbursement_send", Some("reimbursement"), Some(id), Some(&detail));
+
+        Ok(())
+    })?;
+
+    let _ = app; // suppress unused warning
     Ok(())
 }
 
@@ -437,15 +623,17 @@ pub async fn reimbursements_send_email(_app: tauri::AppHandle, _id: i64) -> AppR
 pub fn reimbursements_count_by_status() -> AppResult<Vec<serde_json::Value>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT status, COUNT(*) as count FROM reimbursements GROUP BY status",
+            "SELECT status, COUNT(*) as count, COALESCE(SUM(actual_amount), 0.0) as total_amount FROM reimbursements GROUP BY status",
         )?;
 
         let rows = stmt.query_map([], |row| {
             let status: String = row.get(0)?;
             let count: i64 = row.get(1)?;
+            let total_amount: f64 = row.get(2)?;
             Ok(serde_json::json!({
                 "status": status,
                 "count": count,
+                "totalAmount": total_amount,
             }))
         })?;
 
@@ -458,10 +646,97 @@ pub fn reimbursements_count_by_status() -> AppResult<Vec<serde_json::Value>> {
 }
 
 #[tauri::command]
-pub fn reimbursements_preview_email(_id: i64) -> AppResult<serde_json::Value> {
-    // TODO: Implement actual email preview generation
+pub fn reimbursements_preview_email(
+    id: i64,
+    options: Option<SendEmailOptions>,
+) -> AppResult<serde_json::Value> {
+    // 1. Load reimbursement and its invoices
+    let reimbursement = db::with_conn(|conn| {
+        conn.query_row(
+            "SELECT id, title, reason, target_amount, actual_amount, date, status,
+                    email_to, email_sent_at, created_at, updated_at
+             FROM reimbursements WHERE id = ?1",
+            rusqlite::params![id],
+            row_to_reimbursement,
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                AppError::NotFound(format!("Reimbursement with id {} not found", id))
+            }
+            other => AppError::Db(other),
+        })
+    })?;
+
+    let invoices =
+        db::with_conn(|conn| load_invoices_for_reimbursement(conn, id).map_err(AppError::Db))?;
+
+    // 2. Load email template from settings, or use defaults
+    let (subject_template, body_template) = db::with_conn(|conn| {
+        let subject: Result<String, rusqlite::Error> = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'email_template_subject'",
+            rusqlite::params![],
+            |row| row.get(0),
+        );
+        let subject = subject.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_subject());
+        let body: Result<String, rusqlite::Error> = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'email_template_body'",
+            rusqlite::params![],
+            |row| row.get(0),
+        );
+        let body = body.unwrap_or_else(|_| crate::services::email::smtp::default_email_template_body());
+        Ok::<_, AppError>((subject, body))
+    })?;
+
+    // Use custom subject/body from options if provided
+    let subject_template = options.as_ref().and_then(|o| o.custom_subject.clone()).unwrap_or(subject_template);
+    let body_template = options.as_ref().and_then(|o| o.custom_body.clone()).unwrap_or(body_template);
+
+    // 3. Build invoice JSON for template rendering
+    let invoice_count = invoices.len();
+    let invoices_json: Vec<serde_json::Value> = invoices
+        .iter()
+        .map(|inv| {
+            serde_json::json!({
+                "invoiceNumber": inv.invoice_number.as_deref().unwrap_or("-"),
+                "sellerName": inv.seller_name.as_deref().unwrap_or("-"),
+                "totalAmount": inv.total_amount.map(|a| format!("{:.2}", a)),
+                "invoiceDate": inv.invoice_date.as_deref().unwrap_or("-"),
+            })
+        })
+        .collect();
+
+    let invoice_table_html = crate::services::email::smtp::render_invoice_table(&invoices_json);
+
+    // 4. Render subject and body
+    let target_amount_str = format!("{:.2}", reimbursement.target_amount);
+    let actual_amount_str = reimbursement
+        .actual_amount
+        .map(|a| format!("{:.2}", a))
+        .unwrap_or_else(|| "-".to_string());
+
+    let rendered_subject = crate::services::email::smtp::render_email_template(
+        &subject_template,
+        &reimbursement.title,
+        &reimbursement.reason,
+        &reimbursement.date,
+        &target_amount_str,
+        &actual_amount_str,
+        invoice_count,
+        &invoice_table_html,
+    );
+    let rendered_body = crate::services::email::smtp::render_email_template(
+        &body_template,
+        &reimbursement.title,
+        &reimbursement.reason,
+        &reimbursement.date,
+        &target_amount_str,
+        &actual_amount_str,
+        invoice_count,
+        &invoice_table_html,
+    );
+
     Ok(serde_json::json!({
-        "subject": "",
-        "body": "",
+        "subject": rendered_subject,
+        "body": rendered_body,
     }))
 }

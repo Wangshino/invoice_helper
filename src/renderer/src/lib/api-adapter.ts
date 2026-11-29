@@ -12,7 +12,6 @@
  */
 
 import { invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   IpcResult,
   Invoice,
@@ -68,7 +67,7 @@ export const api = {
       return invokeAsResult('invoices_get_by_id', { id })
     },
 
-    create(params: CreateInvoiceParams): Promise<IpcResult<{ id: number }>> {
+    create(params: CreateInvoiceParams): Promise<IpcResult<Invoice>> {
       return invokeAsResult('invoices_create', { params })
     },
 
@@ -100,8 +99,9 @@ export const api = {
       return invokeAsResult('invoices_read_file_as_base64', { id })
     },
 
-    extractOfdImages(id: number): Promise<IpcResult<string[]>> {
-      return invokeAsResult('invoices_extract_ofd_images', { id })
+    // OFD image extraction — not yet implemented in Tauri backend
+    extractOfdImages(_id: number): Promise<IpcResult<string[]>> {
+      return Promise.resolve({ success: true, data: [] })
     },
 
     batchDelete(ids: number[]): Promise<IpcResult<void>> {
@@ -143,12 +143,12 @@ export const api = {
       return invokeAsResult('email_accounts_get_by_id', { id })
     },
 
-    create(params: CreateEmailAccountParams): Promise<IpcResult<{ id: number }>> {
+    create(params: CreateEmailAccountParams): Promise<IpcResult<EmailAccount>> {
       return invokeAsResult('email_accounts_create', { params })
     },
 
     update(id: number, data: UpdateEmailAccountParams): Promise<IpcResult<void>> {
-      return invokeAsResult('email_accounts_update', { id, data })
+      return invokeAsResult('email_accounts_update', { id, params: data })
     },
 
     remove(id: number): Promise<IpcResult<void>> {
@@ -160,11 +160,11 @@ export const api = {
     },
 
     syncEmails(accountId: number): Promise<IpcResult<EmailSyncResult>> {
-      return invokeAsResult('email_accounts_sync_emails', { accountId })
+      return invokeAsResult('email_accounts_sync_emails', { id: accountId })
     },
 
     testConnectionById(accountId: number): Promise<IpcResult<boolean>> {
-      return invokeAsResult('email_accounts_test_connection_by_id', { accountId })
+      return invokeAsResult('email_accounts_test_connection_by_id', { id: accountId })
     },
 
     listFolders(params: {
@@ -173,11 +173,16 @@ export const api = {
       email: string
       password: string
     }): Promise<IpcResult<string[]>> {
-      return invokeAsResult('email_accounts_list_folders', { params })
+      return invokeAsResult('email_accounts_list_folders', {
+        host: params.imapHost,
+        port: params.imapPort,
+        user: params.email,
+        password: params.password
+      })
     },
 
     listFoldersById(accountId: number): Promise<IpcResult<string[]>> {
-      return invokeAsResult('email_accounts_list_folders_by_id', { accountId })
+      return invokeAsResult('email_accounts_list_folders_by_id', { id: accountId })
     },
 
     resetSync(id: number): Promise<IpcResult<void>> {
@@ -236,7 +241,7 @@ export const api = {
       return invokeAsResult('reimbursements_get_by_id', { id })
     },
 
-    create(params: CreateReimbursementParams): Promise<IpcResult<{ id: number }>> {
+    create(params: CreateReimbursementParams): Promise<IpcResult<Reimbursement>> {
       return invokeAsResult('reimbursements_create', { params })
     },
 
@@ -284,7 +289,7 @@ export const api = {
     },
 
     findByReimbursement(reimbId: number): Promise<IpcResult<SentEmail[]>> {
-      return invokeAsResult('sent_emails_find_by_reimbursement', { reimbId })
+      return invokeAsResult('sent_emails_find_by_reimbursement', { reimbursementId: reimbId })
     },
 
     remove(id: number): Promise<IpcResult<void>> {
@@ -350,59 +355,32 @@ export const api = {
   // ============ Updater ============
   updater: {
     check(): Promise<IpcResult<void>> {
-      return invokeAsResult('updater_check')
+      // TODO: integrate @tauri-apps/plugin-updater when installed
+      return Promise.resolve({ success: true, data: undefined })
     },
 
     download(): Promise<IpcResult<void>> {
-      return invokeAsResult('updater_download')
+      return Promise.resolve({ success: true, data: undefined })
     },
 
     install(): Promise<IpcResult<void>> {
-      return invokeAsResult('updater_install')
+      return Promise.resolve({ success: true, data: undefined })
     },
 
     onStatus(
-      callback: (status: string, info?: string) => void
+      _callback: (status: string, _info?: string) => void
     ): () => void {
-      let unlisten: UnlistenFn | undefined
-
-      listen<{ status: string; info?: string }>('updater-status', (event) => {
-        callback(event.payload.status, event.payload.info)
-      }).then((fn) => {
-        unlisten = fn
-      }).catch(() => {
-        // Tauri internals not available (e.g. running in browser during dev)
-      })
-
-      return () => {
-        unlisten?.()
-      }
+      return () => {}
     },
 
     onProgress(
-      callback: (progress: {
+      _callback: (progress: {
         percent: number
         transferred: number
         total: number
       }) => void
     ): () => void {
-      let unlisten: UnlistenFn | undefined
-
-      listen<{
-        percent: number
-        transferred: number
-        total: number
-      }>('updater-progress', (event) => {
-        callback(event.payload)
-      }).then((fn) => {
-        unlisten = fn
-      }).catch(() => {
-        // Tauri internals not available (e.g. running in browser during dev)
-      })
-
-      return () => {
-        unlisten?.()
-      }
+      return () => {}
     }
   }
 } as const

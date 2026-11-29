@@ -8,3 +8,4 @@ pub mod matching;
 pub mod operation_logs;
 pub mod backup;
 pub mod app_commands;
+pub mod email_sync;

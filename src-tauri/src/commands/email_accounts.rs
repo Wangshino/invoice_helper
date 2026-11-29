@@ -214,51 +214,370 @@ pub fn email_accounts_remove(id: i64) -> AppResult<()> {
     })
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionParams {
+    email: String,
+    imap_host: String,
+    imap_port: i64,
+    password: String,
+}
+
 #[tauri::command]
-pub async fn email_accounts_test_connection(
-    _host: String,
-    _port: i64,
-    _user: String,
-    _password: String,
-) -> AppResult<bool> {
-    // TODO: Implement actual IMAP connection test
+pub async fn email_accounts_test_connection(params: TestConnectionParams) -> AppResult<bool> {
+    crate::services::email::imap::test_imap_connection(
+        &params.imap_host,
+        params.imap_port as u16,
+        &params.email,
+        &params.password,
+    )
+    .await
+    .map_err(|e| AppError::Custom(e))?;
     Ok(true)
 }
 
 #[tauri::command]
-pub async fn email_accounts_test_connection_by_id(_id: i64) -> AppResult<bool> {
-    // TODO: Implement actual IMAP connection test by account id
+pub async fn email_accounts_test_connection_by_id(id: i64) -> AppResult<bool> {
+    let (host, port, email, encrypted_password) = db::with_conn(|conn| {
+        let account = conn
+            .query_row(
+                "SELECT imap_host, imap_port, email, password FROM email_accounts WHERE id = ?1",
+                rusqlite::params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    AppError::NotFound(format!("Email account {} not found", id))
+                }
+                other => AppError::Db(other),
+            })?;
+        Ok(account)
+    })?;
+
+    let password = crate::services::crypto::decrypt(&encrypted_password)
+        .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
+
+    crate::services::email::imap::test_imap_connection(&host, port as u16, &email, &password)
+        .await
+        .map_err(|e| AppError::Custom(e))?;
     Ok(true)
 }
 
 #[tauri::command]
 pub async fn email_accounts_sync_emails(
     _app: tauri::AppHandle,
-    _id: i64,
+    id: i64,
 ) -> AppResult<serde_json::Value> {
-    // TODO: Implement actual email sync logic
+    // 1. Look up account from DB
+    let (host, port, email, encrypted_password, mail_folder, sync_limit, last_sync_uid) =
+        db::with_conn(|conn| {
+            let account = conn
+                .query_row(
+                    "SELECT imap_host, imap_port, email, password, mail_folder, sync_limit, last_sync_uid
+                     FROM email_accounts WHERE id = ?1",
+                    rusqlite::params![id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        ))
+                    },
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        AppError::NotFound(format!("Email account {} not found", id))
+                    }
+                    other => AppError::Db(other),
+                })?;
+            Ok(account)
+        })?;
+
+    // 2. Decrypt password
+    let password = crate::services::crypto::decrypt(&encrypted_password)
+        .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
+
+    // 3. Determine download directory
+    let app_data_dir = dirs::data_dir()
+        .ok_or_else(|| AppError::Custom("Could not determine app data directory".into()))?;
+    let download_dir = app_data_dir
+        .join("invoice-helper")
+        .join("downloads")
+        .to_str()
+        .unwrap_or("downloads")
+        .to_string();
+
+    // 4. Get API settings for PDF OCR
+    let (api_key, secret_key) = db::with_conn(|conn| {
+        let get = |key: &str| -> Result<Option<String>, rusqlite::Error> {
+            let result = conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                rusqlite::params![key],
+                |row| row.get::<_, String>(0),
+            );
+            match result {
+                Ok(v) => Ok(Some(v)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        Ok((get("baidu_ocr_api_key")?, get("baidu_ocr_secret_key")?))
+    })?;
+
+    // 5. Call sync_emails
+    let last_uid_opt = last_sync_uid.map(|v| v as u32);
+    let sync_result = crate::services::email::imap::sync_emails(
+        &host,
+        port as u16,
+        &email,
+        &password,
+        &mail_folder,
+        sync_limit as u32,
+        last_uid_opt,
+        &download_dir,
+    )
+    .await
+    .map_err(|e| AppError::Custom(e))?;
+
+    // 6. Parse downloaded files and insert invoices
+    let mut parsed_imported: u32 = 0;
+    let mut parse_failed: u32 = 0;
+    let mut skipped_parse: u32 = 0;
+
+    for file_path in &sync_result.downloaded_files {
+        let path = std::path::Path::new(file_path);
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        let parse_result: Result<crate::models::ParsedInvoice, String> = match extension.as_str() {
+            "ofd" => {
+                let data = std::fs::read(file_path)
+                    .map_err(|e| format!("Failed to read OFD file '{}': {}", file_path, e))
+                    .map_err(|e| AppError::Custom(e))?;
+                match crate::services::parsers::ofd::parse_ofd(&data) {
+                    Ok(invoice) => Ok(invoice),
+                    Err(e) => Err(e),
+                }
+            }
+            "xml" => {
+                let data = std::fs::read(file_path)
+                    .map_err(|e| format!("Failed to read XML file '{}': {}", file_path, e))
+                    .map_err(|e| AppError::Custom(e))?;
+                match crate::services::parsers::xml::parse_xml(&data) {
+                    Ok(invoice) => Ok(invoice),
+                    Err(e) => Err(e),
+                }
+            }
+            "pdf" => {
+                match crate::services::parsers::pdf::parse_pdf(
+                    file_path,
+                    api_key.clone(),
+                    secret_key.clone(),
+                )
+                .await
+                {
+                    Ok(invoice) => Ok(invoice),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                log::warn!(
+                    "[sync] Unknown file extension '{}', skipping: {}",
+                    extension,
+                    file_path
+                );
+                skipped_parse += 1;
+                continue;
+            }
+        };
+
+        match parse_result {
+            Ok(parsed) => {
+                // Check for duplicate invoice_number
+                let is_duplicate = if let Some(ref number) = parsed.invoice_number {
+                    db::with_conn(|conn| {
+                        let count: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM invoices WHERE invoice_number = ?1",
+                            rusqlite::params![number],
+                            |row| row.get(0),
+                        )?;
+                        Ok(count > 0)
+                    })
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                if is_duplicate {
+                    log::info!(
+                        "[sync] Duplicate invoice number {:?}, skipping: {}",
+                        parsed.invoice_number,
+                        file_path
+                    );
+                    skipped_parse += 1;
+                    continue;
+                }
+
+                // Insert invoice into DB
+                let insert_result = db::with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO invoices (invoice_number, invoice_code, invoice_date, invoice_type,
+                         seller_name, seller_tax_id, buyer_name, buyer_tax_id, amount, tax_amount,
+                         total_amount, invoice_content, file_path, file_type, file_name, source,
+                         email_account_id, status)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'email', ?16, 'unreimbursed')",
+                        rusqlite::params![
+                            parsed.invoice_number,
+                            parsed.invoice_code,
+                            parsed.invoice_date,
+                            parsed.invoice_type,
+                            parsed.seller_name,
+                            parsed.seller_tax_id,
+                            parsed.buyer_name,
+                            parsed.buyer_tax_id,
+                            parsed.amount,
+                            parsed.tax_amount,
+                            parsed.total_amount,
+                            parsed.invoice_content,
+                            file_path,
+                            extension,
+                            file_name,
+                            id,
+                        ],
+                    )?;
+                    Ok(())
+                });
+
+                match insert_result {
+                    Ok(_) => {
+                        parsed_imported += 1;
+                        log::info!("[sync] Imported invoice from: {}", file_path);
+                    }
+                    Err(e) => {
+                        parse_failed += 1;
+                        log::error!("[sync] Failed to insert invoice from '{}': {}", file_path, e);
+                    }
+                }
+            }
+            Err(e) => {
+                parse_failed += 1;
+                log::error!("[sync] Failed to parse '{}': {}", file_path, e);
+            }
+        }
+    }
+
+    // 7. Update last_sync_uid on the account
+    if sync_result.last_uid > 0 {
+        let _ = db::with_conn(|conn| {
+            conn.execute(
+                "UPDATE email_accounts SET last_sync_uid = ?1 WHERE id = ?2",
+                rusqlite::params![sync_result.last_uid as i64, id],
+            )?;
+            Ok(())
+        });
+    }
+
+    // 8. Insert sync log
+    let scanned = sync_result.imported + sync_result.skipped + sync_result.failed;
+    let total_imported = sync_result.imported as i64 + parsed_imported as i64;
+    let total_skipped = sync_result.skipped as i64 + skipped_parse as i64;
+    let total_failed = sync_result.failed as i64 + parse_failed as i64;
+
+    let _ = db::with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sync_logs (email_account_id, scanned, imported, skipped, failed, full_log)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                id,
+                scanned as i64,
+                total_imported,
+                total_skipped,
+                total_failed,
+                format!(
+                    "Downloaded {} files, parsed {} successfully, {} parse failures",
+                    sync_result.downloaded_files.len(),
+                    parsed_imported,
+                    parse_failed
+                ),
+            ],
+        )?;
+        Ok(())
+    });
+
     Ok(serde_json::json!({
-        "imported": 0,
-        "skipped": 0,
-        "failed": 0,
+        "imported": total_imported,
+        "skipped": total_skipped,
+        "failed": total_failed,
     }))
 }
 
 #[tauri::command]
 pub async fn email_accounts_list_folders(
-    _host: String,
-    _port: i64,
-    _user: String,
-    _password: String,
+    host: String,
+    port: i64,
+    user: String,
+    password: String,
 ) -> AppResult<Vec<String>> {
-    // TODO: Implement actual IMAP folder listing
-    Ok(vec!["INBOX".to_string()])
+    let folders =
+        crate::services::email::imap::list_imap_folders(&host, port as u16, &user, &password)
+            .await
+            .map_err(|e| AppError::Custom(e))?;
+    Ok(folders)
 }
 
 #[tauri::command]
-pub async fn email_accounts_list_folders_by_id(_id: i64) -> AppResult<Vec<String>> {
-    // TODO: Implement actual IMAP folder listing by account id
-    Ok(vec!["INBOX".to_string()])
+pub async fn email_accounts_list_folders_by_id(id: i64) -> AppResult<Vec<String>> {
+    let (host, port, email, encrypted_password) = db::with_conn(|conn| {
+        let account = conn
+            .query_row(
+                "SELECT imap_host, imap_port, email, password FROM email_accounts WHERE id = ?1",
+                rusqlite::params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    AppError::NotFound(format!("Email account {} not found", id))
+                }
+                other => AppError::Db(other),
+            })?;
+        Ok(account)
+    })?;
+
+    let password = crate::services::crypto::decrypt(&encrypted_password)
+        .map_err(|e| AppError::Custom(format!("Password decryption failed: {}", e)))?;
+
+    let folders =
+        crate::services::email::imap::list_imap_folders(&host, port as u16, &email, &password)
+            .await
+            .map_err(|e| AppError::Custom(e))?;
+    Ok(folders)
 }
 
 #[tauri::command]

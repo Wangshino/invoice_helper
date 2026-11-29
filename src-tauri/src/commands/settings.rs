@@ -27,22 +27,18 @@ pub fn settings_set(key: String, value: String) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn settings_get_all() -> AppResult<Vec<serde_json::Value>> {
+pub fn settings_get_all() -> AppResult<std::collections::HashMap<String, String>> {
     db::with_conn(|conn| {
         let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
         let rows = stmt.query_map([], |row| {
-            let key: String = row.get(0)?;
-            let value: String = row.get(1)?;
-            Ok(serde_json::json!({
-                "key": key,
-                "value": value,
-            }))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
 
-        let mut results = Vec::new();
+        let mut map = std::collections::HashMap::new();
         for row in rows {
-            results.push(row?);
+            let (key, value) = row?;
+            map.insert(key, value);
         }
-        Ok(results)
+        Ok(map)
     })
 }

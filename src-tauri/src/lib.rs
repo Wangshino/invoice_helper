@@ -1,7 +1,7 @@
 mod commands;
 mod errors;
-mod models;
-mod services;
+pub mod models;
+pub mod services; // pub for examples/test binary; Tauri commands use `mod` internally
 
 use tauri::Manager;
 
@@ -66,6 +66,9 @@ pub fn run() {
             commands::matching::matching_find_best_combinations,
             commands::backup::backup_create,
             commands::backup::backup_restore,
+            commands::email_sync::email_sync_get_log,
+            commands::email_sync::email_sync_clear_log,
+            commands::email_sync::email_sync_set_debug,
         ])
         .setup(|app| {
             let app_dir = app

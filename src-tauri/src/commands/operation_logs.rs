@@ -3,17 +3,18 @@ use crate::models::OperationLog;
 use crate::services::db;
 
 #[tauri::command]
-pub fn operation_logs_get_recent() -> AppResult<Vec<OperationLog>> {
+pub fn operation_logs_get_recent(limit: Option<i64>) -> AppResult<Vec<OperationLog>> {
     db::with_conn(|conn| {
+        let row_limit = limit.unwrap_or(100);
         let mut stmt = conn.prepare(
             "SELECT id, action, target_type, target_id, detail, created_at
              FROM operation_logs
              ORDER BY created_at DESC
-             LIMIT 100",
+             LIMIT ?1",
         )?;
 
         let logs = stmt
-            .query_map([], |row| {
+            .query_map(rusqlite::params![row_limit], |row| {
                 Ok(OperationLog {
                     id: row.get(0)?,
                     action: row.get(1)?,

@@ -24,6 +24,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        // In-app updates, and the relaunch needed to start the new version on macOS.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             commands::invoices::invoices_get_all,
             commands::invoices::invoices_get_by_id,
@@ -113,4 +116,74 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod release_artifact_tests {
+    /// Resolve an environment variable to an existing file below this crate's
+    /// `target/` directory. Anything else is rejected.
+    fn build_artifact(env_var: &str) -> std::path::PathBuf {
+        let build_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .canonicalize()
+            .expect("target directory exists after a build");
+
+        let path = std::env::var_os(env_var)
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+            .and_then(|path| path.canonicalize().ok())
+            .unwrap_or_else(|| panic!("{env_var} must name an existing file"));
+        assert!(
+            path.starts_with(&build_root),
+            "{env_var} must point to a file below {}",
+            build_root.display()
+        );
+        path
+    }
+
+    /// Check that an update archive was signed with the key whose public half
+    /// ships in `tauri.conf.json`, i.e. that key pair and configuration belong
+    /// together. Only meaningful with a built archive:
+    ///
+    /// ```text
+    /// IH_UPDATER_ARTIFACT="<target>/…/Invoice Helper.app.tar.gz" \
+    /// IH_UPDATER_SIGNATURE="<target>/…/Invoice Helper.app.tar.gz.sig" \
+    ///   cargo test --lib release_artifact -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs a built update archive; see docs/dev-log.md"]
+    fn update_archive_is_signed_by_the_configured_key() {
+        use minisign_verify::{PublicKey, Signature};
+
+        use base64::Engine as _;
+
+        let artifact = build_artifact("IH_UPDATER_ARTIFACT");
+        let signature = build_artifact("IH_UPDATER_SIGNATURE");
+
+        let config_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config_path).expect("tauri.conf.json is readable"),
+        )
+        .expect("tauri.conf.json parses");
+        // Tauri stores the public key, and writes the `.sig` file, as base64
+        // around the minisign text; decode that outer layer first.
+        let unpem = |text: &str| -> String {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text.trim())
+                .expect("base64, as written by `tauri signer`");
+            String::from_utf8(bytes).expect("minisign text is UTF-8")
+        };
+        let pubkey = config["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .expect("plugins.updater.pubkey is configured");
+        let key = PublicKey::decode(&unpem(pubkey)).expect("the configured public key decodes");
+
+        let archive = std::fs::read(&artifact).expect("update archive is readable");
+        let signature_text = std::fs::read_to_string(&signature).expect("signature is readable");
+        let signature = Signature::decode(&unpem(&signature_text)).expect("signature decodes");
+
+        key.verify(&archive, &signature, false)
+            .expect("the archive must be signed by the configured key");
+    }
 }

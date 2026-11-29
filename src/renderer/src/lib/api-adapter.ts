@@ -12,6 +12,8 @@
  */
 
 import { invoke } from '@tauri-apps/api/core'
+import { check as checkForUpdate, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater'
+import { relaunch } from '@tauri-apps/plugin-process'
 import type {
   IpcResult,
   Invoice,
@@ -47,6 +49,101 @@ async function invokeAsResult<T>(cmd: string, args?: Record<string, unknown>): P
     const message = err instanceof Error ? err.message : String(err)
     return { success: false, error: message }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Updater
+//
+// The About dialog keeps the interface of the Electron updater — status events,
+// progress events and the actions check / download / install. Only the
+// transport differs: the Tauri updater plugin does the work.
+// ---------------------------------------------------------------------------
+
+type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error'
+
+type UpdateProgress = { percent: number; transferred: number; total: number }
+
+const statusListeners = new Set<(status: UpdateStatus, info?: string) => void>()
+const progressListeners = new Set<(progress: UpdateProgress) => void>()
+
+function emitStatus(status: UpdateStatus, info?: string): void {
+  statusListeners.forEach((listener) => listener(status, info))
+}
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** The update found by the last check, held until it is installed or replaced. */
+let pendingUpdate: Update | null = null
+let updateDownloaded = false
+
+async function lookForUpdates(): Promise<void> {
+  emitStatus('checking')
+  try {
+    const update = await checkForUpdate({ timeout: 15000 })
+    if (pendingUpdate && pendingUpdate !== update) {
+      await pendingUpdate.close().catch(() => undefined)
+    }
+    pendingUpdate = update
+    updateDownloaded = false
+    if (update) {
+      emitStatus('available', update.version)
+    } else {
+      emitStatus('not-available')
+    }
+  } catch (err) {
+    pendingUpdate = null
+    emitStatus('error', describeError(err))
+    throw err
+  }
+}
+
+async function downloadUpdate(): Promise<void> {
+  const update = pendingUpdate
+  if (!update) throw new Error('请先检查更新')
+  emitStatus('downloading')
+
+  let total = 0
+  let transferred = 0
+  await update.download((event: DownloadEvent) => {
+    if (event.event === 'Started') {
+      total = event.data.contentLength ?? 0
+    } else if (event.event === 'Progress') {
+      transferred += event.data.chunkLength
+      const progress: UpdateProgress = {
+        percent: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 0,
+        transferred,
+        total
+      }
+      progressListeners.forEach((listener) => listener(progress))
+    }
+  })
+  updateDownloaded = true
+  emitStatus('downloaded')
+}
+
+async function installUpdate(): Promise<void> {
+  const update = pendingUpdate
+  if (!update || !updateDownloaded) throw new Error('更新尚未下载完成')
+  // On Windows the installer restarts the app by itself; elsewhere the new
+  // version starts with the relaunch below.
+  await update.install()
+  await relaunch()
+}
+
+// Like the Electron build, look for updates when the application starts. The
+// result only shows up in the About dialog. Not in development mode: there is
+// no installed application to update there.
+if (import.meta.env.PROD) {
+  lookForUpdates().catch(() => undefined)
 }
 
 // ---------------------------------------------------------------------------
@@ -354,33 +451,42 @@ export const api = {
 
   // ============ Updater ============
   updater: {
-    check(): Promise<IpcResult<void>> {
-      // TODO: integrate @tauri-apps/plugin-updater when installed
-      return Promise.resolve({ success: true, data: undefined })
+    async check(): Promise<IpcResult<void>> {
+      try {
+        await lookForUpdates()
+        return { success: true, data: undefined }
+      } catch (err) {
+        return { success: false, error: describeError(err) }
+      }
     },
 
-    download(): Promise<IpcResult<void>> {
-      return Promise.resolve({ success: true, data: undefined })
+    async download(): Promise<IpcResult<void>> {
+      try {
+        await downloadUpdate()
+        return { success: true, data: undefined }
+      } catch (err) {
+        emitStatus('error', describeError(err))
+        return { success: false, error: describeError(err) }
+      }
     },
 
-    install(): Promise<IpcResult<void>> {
-      return Promise.resolve({ success: true, data: undefined })
+    async install(): Promise<IpcResult<void>> {
+      try {
+        await installUpdate()
+        return { success: true, data: undefined }
+      } catch (err) {
+        return { success: false, error: describeError(err) }
+      }
     },
 
-    onStatus(
-      _callback: (status: string, _info?: string) => void
-    ): () => void {
-      return () => {}
+    onStatus(callback: (status: UpdateStatus, info?: string) => void): () => void {
+      statusListeners.add(callback)
+      return () => statusListeners.delete(callback)
     },
 
-    onProgress(
-      _callback: (progress: {
-        percent: number
-        transferred: number
-        total: number
-      }) => void
-    ): () => void {
-      return () => {}
+    onProgress(callback: (progress: UpdateProgress) => void): () => void {
+      progressListeners.add(callback)
+      return () => progressListeners.delete(callback)
     }
   }
 } as const

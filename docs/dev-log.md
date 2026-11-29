@@ -284,3 +284,24 @@ node -e "const {decrypt}=require('/tmp/electron-crypto.cjs');console.log(decrypt
 
 `.github/workflows/build.yml` 从 Electron 流程换成 Tauri：推送到 `main`、`feat/**` 或提 PR 时，在 macOS 和 Windows 上各跑一遍 `cargo test --locked` 并构建安装包上传；推送 `v*` 标签时额外创建一个**草稿** Release，附上 DMG 和 Windows 安装包。Windows 上没有测试环境，所以 CI 的 Windows 测试是目前唯一能实际执行 Windows 分支代码的地方。
 
+### 自动更新
+
+- **密钥对**由官方工具生成：`npm run tauri -- signer generate -w ~/.tauri/invoice-helper-updater.key --ci`。私钥是 `~/.tauri/invoice-helper-updater.key`（权限 600），**务必备份到别处**：私钥丢失后，已安装的应用再也验不过新版本，只能重新发布一份带新公钥的安装包让用户手动升级。公钥写在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，不是秘密。
+- **更新端点**是 GitHub Release 里的 `latest.json`（`…/releases/latest/download/latest.json`），Release 正式发布后才访问得到，草稿不行。
+- **只有发行构建生成更新包**：`npm run tauri -- build --config src-tauri/tauri.release.conf.json`，并需要环境变量 `TAURI_SIGNING_PRIVATE_KEY`。日常构建不带这份覆盖配置，不需要私钥。
+- **CI** 在推送 `v*` 标签时读取仓库 Secret `TAURI_SIGNING_PRIVATE_KEY` 完成签名；Release 由 `tauri-apps/tauri-action` 创建（草稿），它把 macOS 和 Windows 的更新信息合并进同一份 `latest.json`。
+- **前端**：`api.updater` 用 `@tauri-apps/plugin-updater` 实现，接口与 Electron 版一致，「关于」弹窗没有改动。生产构建启动时会静默检查一次（与 Electron 版相同）；第一份 `latest.json` 发布之前，日志里会有一条 `update endpoint did not respond with a successful status code`，属预期。
+- macOS 上安装完要靠 `@tauri-apps/plugin-process` 的 `relaunch()` 重启到新版本；Windows 上安装器会自己重启。
+- 与 Electron 版不同，macOS 的更新不依赖 Apple 签名（Electron 版因此只能跳转浏览器下载）。未公证的应用在原地替换后会不会触发 Gatekeeper，需要用一份真实的 Release 验证一次。
+
+验证密钥对与配置是否匹配（用配置里的公钥验签更新包）：
+
+```bash
+TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/invoice-helper-updater.key)" \
+  npm run tauri -- build --target aarch64-apple-darwin --config src-tauri/tauri.release.conf.json
+cd src-tauri
+IH_UPDATER_ARTIFACT="$PWD/target/aarch64-apple-darwin/release/bundle/macos/Invoice Helper.app.tar.gz" \
+IH_UPDATER_SIGNATURE="$PWD/target/aarch64-apple-darwin/release/bundle/macos/Invoice Helper.app.tar.gz.sig" \
+  cargo test --lib release_artifact -- --ignored
+```
+

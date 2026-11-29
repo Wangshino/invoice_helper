@@ -47,6 +47,11 @@ pdf-inspector = { git = "https://github.com/firecrawl/pdf-inspector", branch = "
 tauri-plugin-log = "2.10.2"
 scrypt = "0.11"
 tauri-plugin-opener = "2"
+tauri-plugin-process = "2"
+
+[dev-dependencies]
+# Checks release artifacts against the public key in tauri.conf.json (see lib.rs tests).
+minisign-verify = "0.3"
 
 [target."cfg(windows)".dependencies]
 winreg = "0.55"

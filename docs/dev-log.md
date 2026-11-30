@@ -341,3 +341,11 @@ IH_UPDATER_SIGNATURE="$PWD/target/aarch64-apple-darwin/release/bundle/macos/Invo
 
 **这次没能实测的**：网易邮箱的同步（需要真实账户）、发送邮件（同上）、Windows 上的任何一项——都等 Windows 上复测。
 
+### 1.2.0 发布与 Electron 代码移除（2026-11-30）
+
+- Windows 复测通过后发布 **v1.2.0**：main 快进合并、打 tag、CI 签名构建、草稿 Release 人工确认后发布。`releases/latest/download/latest.json` 即更新端点，发布后才可访问。
+- 发布后删除了全部 Electron 代码：`src/main/`、`src/preload/`、`electron.vite.config.ts`、`electron-builder.yml`、`build/`（图标源文件在 `src/renderer/src/assets/icon.svg`，内容一致）、`scripts/rebuild-native.mjs`、`tsconfig.node.json`。
+- package.json 移除 13 个运行时依赖和 16 个开发依赖（npm 包数从 1008 降到 297），死脚本（`lint` 无配置文件、`postinstall`、electron 系列）一并移除。保留 `@electron-toolkit/tsconfig`——它只是 tsconfig 预设，与 Electron 运行时无关。
+- 文档全部重写为 Tauri 版：README（含 macOS 未公证放行说明）、CLAUDE.md、docs/architecture.md、docs/api.md（改为 59 个 Tauri 命令参考）、docs/database.md（驱动与路径）。
+- 教训：`docs/superpowers/` 下的历史迁移计划保留作记录，但里面的命令（如 `npx tauri init` 的交互答案）与最终实际做法有出入，以 dev-log 为准。
+

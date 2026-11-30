@@ -2,11 +2,12 @@
 
 ## 概述
 
-- **数据库**: SQLite 3 (通过 better-sqlite3 驱动)
-- **存储路径**: `~/Library/Application Support/invoice-helper/data/invoice-helper.db`
+- **数据库**: SQLite 3 (通过 rusqlite 驱动)
+- **存储路径**: macOS `~/Library/Application Support/com.invoice-helper/data/invoice-helper.db`，Windows `%APPDATA%\com.invoice-helper\data\invoice-helper.db`
 - **WAL 模式**: 已启用 (提升并发读写性能)
 - **外键约束**: 已启用 (`PRAGMA foreign_keys = ON`)
-- **迁移机制**: 基于 `schema_version` 表的版本化迁移
+- **迁移机制**: 基于 `schema_version` 表的版本化迁移（v1–v8，与 Electron 版相同）
+- **迁移升级**: 从 Electron 旧数据目录（`…/invoice-helper`，无 `com.` 前缀）自动导入，见 `services/legacy_import.rs`
 
 ## 表结构
 
